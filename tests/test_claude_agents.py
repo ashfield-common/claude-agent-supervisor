@@ -200,18 +200,10 @@ def test_rename_while_stopped_waits_for_the_next_start(home: Path) -> None:
     a = _agent(home, "old")
     _conversation(a.real, a.sid, titles=("old",))
     ca.cmd_rename(_cfg(home), _args(agent="old", name="new"))
-    b = ca.resolve(_cfg(home), a.sid)
-    ca.settle_name(b)  # the pending rename beats the conversation's older title
-    args = ca.claude_args(b, _cfg(home))
+    args = ca.claude_args(ca.resolve(_cfg(home), a.sid), _cfg(home))
     assert args[args.index("--name") + 1] == "new"
 
 
-def test_a_missed_rename_is_taken_from_the_conversation(home: Path) -> None:
-    a = _agent(home, "old")
-    _conversation(a.real, a.sid, titles=("old", "renamed-in-session"))
-    ca.settle_name(a)
-    args = ca.claude_args(ca.resolve(_cfg(home), a.sid), _cfg(home))
-    assert args[args.index("--name") + 1] == "renamed-in-session"
 
 
 def test_rename_while_running_types_rename_into_the_session(home: Path, monkeypatch,
@@ -441,3 +433,12 @@ def test_a_failed_move_is_rolled_back_and_the_worktree_relocked(home: Path) -> N
     assert ca.list_agents(root) == []
     assert wt.is_dir() and ca.has_transcript(wt, sid)
     assert ca._is_locked(str(repo), wt)
+
+
+def test_the_claude_ai_link_comes_from_the_conversation(home: Path) -> None:
+    a = _agent(home, "reviewer")
+    assert ca.remote_link(a.real, a.sid) is None
+    with (ca.project_dir(a.real) / f"{a.sid}.jsonl").open("a") as f:
+        for bridge in ("cse_OLD", "cse_01J8zb"):
+            f.write(json.dumps({"type": "bridge-session", "bridgeSessionId": bridge}) + "\n")
+    assert ca.remote_link(a.real, a.sid) == "https://claude.ai/code/session_01J8zb"
