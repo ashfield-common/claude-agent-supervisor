@@ -1032,7 +1032,7 @@ def auth_home(home: Path, monkeypatch) -> Path:
     monkeypatch.setattr(ca, "stop", lambda *sids, wait=20.0: None)
     monkeypatch.setattr(ca, "other_claudes", lambda cfg: [])
     # No tmux here: the check after a switch has its own tests.
-    monkeypatch.setattr(ca, "settle", lambda agents: ([], True))
+    monkeypatch.setattr(ca, "settle", lambda agents, **kw: ([], True))
     return home
 
 
@@ -1342,12 +1342,154 @@ def test_settle_answers_the_dialog_restarts_once_and_wakes(home: Path, monkeypat
 def test_settle_stops_one_without_dont_ask_again(home: Path, monkeypatch) -> None:
     cfg = _cfg(home)
     a = ca.create(cfg, "Builder")
-    no_option = DIALOG.replace("   4. Continue, and don’t ask again for old → new\n", "")
-    panes = _Panes(monkeypatch, {a.sid: [no_option]})
+    neither = DIALOG.replace("   4. Continue, and don’t ask again for old → new\n", "") \
+        .replace("   3. Copy to new@example.com and continue\n", "")
+    panes = _Panes(monkeypatch, {a.sid: [neither]})
     lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
     assert not ok and panes.keys == []
     assert ca.read_json(a.json_path)["stopped"] is True
-    assert "offers no \"don't ask again\"" in lines[0]
+    assert "offers neither \"don't ask again\" nor a copy" in lines[0]
+
+
+NO_DONT_ASK = DIALOG.replace("   4. Continue, and don’t ask again for old → new\n", "")
+
+
+def _copying(monkeypatch, panes: _Panes, a, new: str, key: str = "3") -> None:
+    """Pressing the copy choice files the copy's conversation, as Claude Code does."""
+    def keys(sid, *k, literal=False):
+        panes.keys.append((sid, k))
+        if sid == a.sid and k == (key,):
+            _conversation(a.real, new)
+    monkeypatch.setattr(ca, "_keys", keys)
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_settle_copies_a_session_the_dialog_offers_no_dont_ask_for(
+        home: Path, monkeypatch, linked: bool) -> None:
+    cfg = _cfg(home)
+    elsewhere = home / "work"
+    elsewhere.mkdir()
+    a = ca.create(cfg, "Builder", dir=str(elsewhere) if linked else None,
+                  model="claude-opus-5-5", env={"XMPP_AUTO_JOIN": ""}, account="acct-new")
+    _conversation(a.real, a.sid, age=60)
+    (a.real / "notes.txt").write_text("work in progress\n")
+    new = str(uuid.uuid4())
+    panes = _Panes(monkeypatch, {a.sid: [NO_DONT_ASK, "> \n"], new: ["> \n", BACK]})
+    _copying(monkeypatch, panes, a, new)
+    lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert ok, lines
+    assert panes.keys[0] == (a.sid, ("3",))
+    assert panes.stopped == [a.sid]                   # the copy, stopped to resume as itself
+    b = ca.Agent(new, cfg.root, ca.read_json(cfg.root / f"{new}.json"))
+    assert b.meta == {"name": "Builder", "model": "claude-opus-5-5",
+                      "env": {"XMPP_AUTO_JOIN": ""}, "account": "acct-new",
+                      "copied_from": a.sid}
+    assert (b.real / "notes.txt").read_text() == "work in progress\n"
+    assert ca.has_transcript(b.real, new)
+    assert not a.json_path.exists() and (cfg.root / ".retired" / f"{a.sid}.json").exists()
+    assert [x.sid for x in ca.list_agents(cfg.root)] == [new]
+    assert panes.keys[-1] == (new, ("Enter",)) and panes.keys[-2][1] == (ca.WAKE,)
+    assert lines == [f"Builder ({new}): remote control yes; back at work, woken; carries on "
+                     f"as a copy of {a.sid}, under a new session ID and so a new XMPP address"]
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_a_failed_move_to_the_copy_leaves_the_old_agent(home: Path, monkeypatch,
+                                                         linked: bool) -> None:
+    cfg = _cfg(home)
+    elsewhere = home / "work"
+    elsewhere.mkdir()
+    a = ca.create(cfg, "Builder", dir=str(elsewhere) if linked else None, model="m")
+    _conversation(a.real, a.sid, age=60)
+    (a.real / "notes.txt").write_text("kept\n")
+    new = str(uuid.uuid4())
+    _conversation(a.real, new)
+    monkeypatch.setattr(ca, "stop", lambda *sids, wait=20.0: None)
+    real_save = ca.Agent.save
+
+    def save(self):
+        if self.sid == new:
+            raise OSError("disk full")
+        real_save(self)
+    monkeypatch.setattr(ca.Agent, "save", save)
+    with pytest.raises(OSError):
+        ca.take_copy(a, new)
+    assert [x.sid for x in ca.list_agents(cfg.root)] == [a.sid]
+    assert ca.read_json(a.json_path)["stopped"] is True
+    assert (a.real / "notes.txt").read_text() == "kept\n"
+    assert a.worktree.is_symlink() == linked
+    assert not (cfg.root / f"{new}.worktree").exists()
+    assert not (cfg.root / f"{new}.json").exists()
+
+
+def test_auth_alerts_for_each_agent_moved_onto_a_copy(auth_home: Path, monkeypatch) -> None:
+    cfg = _cfg(auth_home, alert_cmd="true", host="host1")
+    _saved(auth_home, "second", "uuid-b")
+    _saved(auth_home, "first", "uuid-a")
+    a = _agent(auth_home, "reviewer")
+    alerts = _Alerts()
+    monkeypatch.setattr(ca, "send_alert", alerts)
+    new = ca.Agent(str(uuid.uuid4()), cfg.root, {"name": "reviewer"})
+
+    def settle(agents, copied=None, **kw):
+        copied.append((new, a.sid))
+        return [], True
+    monkeypatch.setattr(ca, "settle", settle)
+    ca.cmd_auth(cfg, _args(name="second"))
+    [(event, text)] = alerts.sent
+    assert event == "session-copied"
+    assert f"session {a.sid} is now {new.sid}" in text and "XMPP address" in text
+
+
+def test_settle_confirms_a_copy_then_takes_it(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    _conversation(a.real, a.sid, age=60)
+    new = str(uuid.uuid4())
+    panes = _Panes(monkeypatch, {a.sid: [NO_DONT_ASK, CONFIRM, "> \n"], new: [BACK]})
+    _copying(monkeypatch, panes, a, new)
+    lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert ok and [k for _, k in panes.keys][:2] == [("3",), ("2",)]
+    assert (cfg.root / f"{new}.json").exists()
+
+
+def test_settle_waits_for_the_copy_while_a_dialog_is_up(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    _conversation(a.real, a.sid, age=60)
+    new = str(uuid.uuid4())
+    # The copy's file is there, but the pane still shows a dialog: not taken yet.
+    panes = _Panes(monkeypatch, {a.sid: [NO_DONT_ASK,
+                                         CONFIRM.replace("2. Continue", "2. Keep going")]})
+    _copying(monkeypatch, panes, a, new)
+    lines, ok = ca.settle([a], wait=30, clock=panes.clock, sleep=panes.sleep)
+    assert not ok and not (cfg.root / f"{new}.json").exists() and a.json_path.exists()
+
+
+def test_settle_reports_a_copy_that_never_appears(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    _conversation(a.real, a.sid, age=60)
+    panes = _Panes(monkeypatch, {a.sid: [NO_DONT_ASK, "> \n"]})
+    lines, ok = ca.settle([a], wait=30, clock=panes.clock, sleep=panes.sleep)
+    assert not ok and panes.stopped == [] and a.json_path.exists()
+    assert [k for _, k in panes.keys] == [("3",)]
+
+
+def test_dont_ask_again_is_preferred_to_a_copy(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    panes = _Panes(monkeypatch, {a.sid: [DIALOG, CONFIRM, "> \n", BACK]})
+    ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert panes.keys[0] == (a.sid, ("4",))
+
+
+def test_the_copy_choice_is_found_by_its_words_not_its_place() -> None:
+    moved = (" This session belongs to another account\n"
+             " ❯ 1. Copy to new@example.com and continue\n   2. Exit Claude Code\n"
+             " Esc to cancel\n")
+    assert ca._option(ca.account_dialog(moved), ca.COPY) == "1"
+    assert ca._option(ca.account_dialog(DIALOG), ca.COPY) == "3"
 
 
 def test_settle_discards_a_feedback_draft(home: Path, monkeypatch) -> None:
@@ -1380,7 +1522,7 @@ def test_auth_reports_and_exits_1_when_one_doesnt_come_back(auth_home: Path, mon
     _saved(auth_home, "second", "uuid-b")
     _saved(auth_home, "first", "uuid-a")
     _agent(auth_home, "reviewer")
-    monkeypatch.setattr(ca, "settle", lambda agents: (["reviewer (x): stuck at: y"], False))
+    monkeypatch.setattr(ca, "settle", lambda agents, **kw: (["reviewer (x): stuck at: y"], False))
     with pytest.raises(SystemExit, match="not every agent came back"):
         ca.cmd_auth(cfg, _args(name="second"))
     assert "reviewer (x): stuck at: y" in capsys.readouterr().out
@@ -1419,7 +1561,7 @@ def test_auth_marks_the_switch_afresh_before_its_check(auth_home: Path, monkeypa
     marks = []
     real = ca.mark_switching
     monkeypatch.setattr(ca, "mark_switching", lambda on: (marks.append(on), real(on)))
-    monkeypatch.setattr(ca, "settle", lambda agents: (marks.append("settle"), ([], True))[1])
+    monkeypatch.setattr(ca, "settle", lambda agents, **kw: (marks.append("settle"), ([], True))[1])
     ca.cmd_auth(cfg, _args(name="second"))
     assert marks[-3:] == [True, "settle", False]
 
