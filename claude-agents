@@ -126,6 +126,10 @@ class Config:
     accounts: list[str] = field(default_factory=list)
     # AGENTS_USAGE_ALERT_AT: the usage (percent of any window) that alerts.
     alert_at: float = 98.0
+    # AGENTS_USAGE_PUSH_URL: where each usage read's state is POSTed; "" is off.
+    push_url: str = ""
+    # AGENTS_USAGE_PUSH_TOKEN_FILE: the push's bearer token (64 hex, mode 600).
+    push_token_file: Path = Path("~/.config/claude-agents/usage-push.token")
 
     @property
     def plugins(self) -> list[str]:
@@ -176,6 +180,9 @@ def load_config(path: Path | None = None) -> Config:
         cpu_weight=own.get("AGENTS_CPU_WEIGHT", "").strip(),
         accounts=[a.lower() for a in own.get("AGENTS_ACCOUNTS", "").replace(",", " ").split()],
         alert_at=_alert_at(own.get("AGENTS_USAGE_ALERT_AT", "98")),
+        push_url=own.get("AGENTS_USAGE_PUSH_URL", "").strip(),
+        push_token_file=Path(own.get("AGENTS_USAGE_PUSH_TOKEN_FILE", "")
+                             or _home() / ".config/claude-agents/usage-push.token").expanduser(),
     )
 
 
@@ -2031,6 +2038,12 @@ def _auth_delete(cfg: Config, name: str) -> None:
 # switches by itself (the owner's choice, 2026-12-05; automatic rotation may
 # come later). The access token goes in a request header and nowhere else: not
 # argv, a log line or an alert. A failed read is logged by its type only.
+#
+# With AGENTS_USAGE_PUSH_URL, each read's outcome is also POSTed there as
+# {"generated": <unix seconds>, "state": N}: 0 ok, 1 at AGENTS_USAGE_ALERT_AT,
+# 2 at 100%, 3 unknown (the read failed). No account name and no other key.
+# The bearer token is read from AGENTS_USAGE_PUSH_TOKEN_FILE at each push and
+# goes in the header only; a failed push is logged by its type only.
 
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 USAGE_BETA = "oauth-2025-04-20"
@@ -2040,6 +2053,9 @@ UNKNOWN_ALERT_S = 3600.0
 # How long an account counts as used up when the read gave no reset time.
 NO_RESET_S = 3600.0
 ACCOUNTS_FILE = "accounts.json"
+PUSH_TIMEOUT_S = 10.0
+PUSH_MIN_GAP_S = 60.0
+PUSH_TOKEN_RE = re.compile(r"[0-9a-f]{64}")
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -2088,6 +2104,14 @@ def read_usage(opener=None) -> list[tuple[float, float | None]] | None:
     return windows
 
 
+def usage_state(windows: list[tuple[float, float | None]] | None, alert_at: float) -> int:
+    """The pushed state: 0 ok, 1 at the alert mark, 2 at the limit, 3 unknown."""
+    if windows is None:
+        return 3
+    top = max(u for u, _ in windows)
+    return 2 if top >= 100 else 1 if top >= alert_at else 0
+
+
 def bad_account_names(names: list[str]) -> int:
     """How many of ``names`` are not plain account names, or look like a
     login email, which an alert carrying it would leak."""
@@ -2101,13 +2125,19 @@ def _clock_text(at: float) -> str:
 class UsageWatch:
     """The supervisor's usage alert (off without AGENTS_ACCOUNTS)."""
 
-    def __init__(self, cfg: Config, read=None, clock=time.time) -> None:
+    def __init__(self, cfg: Config, read=None, clock=time.time, push_opener=None) -> None:
         self.cfg = cfg
         self.read = read or read_usage
         self.clock = clock
+        self.push_opener = push_opener
         self.next_read = 0.0
+        self.last_push = float("-inf")
         self.unknown_since: float | None = None
         self.said: set[str] = set()  # alerts sent once until things change
+        self.logged: set[str] = set()  # push problems logged once until fixed
+        if cfg.push_url and not cfg.push_url.startswith("https://"):
+            log("AGENTS_USAGE_PUSH_URL isn't https://; the usage push is off")
+            cfg.push_url = ""
         if cfg.accounts and (bad := bad_account_names(cfg.accounts)):
             log(f"AGENTS_ACCOUNTS: {bad} name(s) look like a login email or aren't "
                 "account names; usage alerts are off (save them under plain names with `auth`)")
@@ -2126,14 +2156,58 @@ class UsageWatch:
         state_dir().mkdir(parents=True, exist_ok=True)
         _write_600(state_dir() / ACCOUNTS_FILE, {"used_up": used})
 
+    def _log_once(self, key: str, text: str) -> None:
+        if key not in self.logged:
+            log(text)
+            self.logged.add(key)
+
+    def _push_token(self) -> str | None:
+        """The push token, or None (each problem logged once, never the token)."""
+        path = self.cfg.push_token_file
+        try:
+            st = path.stat()
+            text = path.read_text().strip()
+        except OSError:
+            self._log_once("push-token", f"usage push: no token in {path}; not pushing")
+            return None
+        if st.st_mode & 0o077 or st.st_uid != os.getuid():
+            self._log_once("push-token", f"usage push: {path} must be ours and mode 600; not pushing")
+            return None
+        if not PUSH_TOKEN_RE.fullmatch(text):
+            self._log_once("push-token", f"usage push: {path} isn't 64 hex digits; not pushing")
+            return None
+        self.logged.discard("push-token")
+        return text
+
+    def push(self, state: int, now: float) -> None:
+        """POST the state to AGENTS_USAGE_PUSH_URL, at most once a minute."""
+        if not self.cfg.push_url or now - self.last_push < PUSH_MIN_GAP_S:
+            return
+        token = self._push_token()
+        if token is None:
+            return
+        self.last_push = now
+        req = urllib.request.Request(
+            self.cfg.push_url, method="POST",
+            data=json.dumps({"generated": int(now), "state": state}).encode(),
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+        try:
+            with (self.push_opener or _usage_opener()).open(req, timeout=PUSH_TIMEOUT_S):
+                pass
+        except Exception as exc:  # noqa: BLE001 - its type only, never its text
+            log(f"usage push: failed ({type(exc).__name__})")
+
     def check(self, agents: list[Agent]) -> None:
-        if not self.cfg.accounts:
+        if not self.cfg.accounts and not self.cfg.push_url:
             return
         now = self.clock()
         if now < self.next_read:
             return
         self.next_read = now + USAGE_EVERY_S
         windows = self.read()
+        self.push(usage_state(windows, self.cfg.alert_at), now)
+        if not self.cfg.accounts:
+            return
         if windows is None:
             self.unknown_since = self.unknown_since or now
             if now - self.unknown_since >= UNKNOWN_ALERT_S:

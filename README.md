@@ -251,6 +251,22 @@ like a login email turns the alerts off at start, with a log line that
 doesn't print it: save the accounts under plain names (`claude-agents auth
 work-1`). Unset: no reads.
 
+**Pushing the usage state.** With `AGENTS_USAGE_PUSH_URL` (an `https://`
+URL; any other turns it off with a log line), each usage read, every 5
+minutes, also POSTs `{"generated": <unix seconds>, "state": N}` there, with
+N 0 when every window is below `AGENTS_USAGE_ALERT_AT`, 1 at or above it, 2
+at 100%, and 3 when the read failed. It carries no account name and no other
+key. It reads usage even without `AGENTS_ACCOUNTS`, which only adds the
+alert. The bearer token is 64 hex digits (32 random bytes) in
+`AGENTS_USAGE_PUSH_TOKEN_FILE` (default
+`~/.config/claude-agents/usage-push.token`). The file must be the
+supervisor's user's and mode 600, and belongs on encrypted storage. It is
+read at each push, so a token put in place later is picked up without a
+restart. Without a usable file nothing is sent, which is logged once. The
+token goes in the `Authorization` header only, through no proxy and following
+no redirect, with a 10-second timeout and at most one push a minute. A
+failed push is logged by its type only, never the token or the reply.
+
 **Background forks.** Interrupting an agent at its terminal (Ctrl-C twice)
 while it has a background task running makes Claude Code offer "move to
 background and exit". That forks the session under Claude Code's daemon, and
