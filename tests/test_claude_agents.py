@@ -11,6 +11,7 @@ import argparse
 import importlib.machinery
 import importlib.util
 import json
+import re
 import os
 import subprocess
 import sys
@@ -2049,3 +2050,165 @@ def test_an_unnumbered_permission_dialog_counts_as_waiting() -> None:
             "  Enter to confirm · Esc to exit\n")
     assert "rm -rf build" in ca.waiting_prompt(text)
     assert ca.waiting_prompt("⏺ done\n\n> \n  ? for shortcuts\n") is None
+
+
+# --- rotation at the limit (issue #16) -----------------------------------------------
+
+
+class _Proc:
+    def __init__(self) -> None:
+        self.code = None
+
+    def poll(self):
+        return self.code
+
+
+@pytest.fixture
+def rotor(rot, monkeypatch):
+    """rot's three saved accounts (a live), with rotation through a, b, c and
+    `start_switch` recorded instead of run."""
+    started = []
+
+    def start(name):
+        started.append(name)
+        p = _Proc()
+        started_procs.append(p)
+        return p
+    started_procs: list = []
+    monkeypatch.setattr(ca, "start_switch", start)
+
+    def make(order=("a", "b", "c"), accounts=(), **kw):
+        r, alerts, clock, usage = rot(accounts=accounts, **kw)
+        r.cfg.rotate = list(order)
+        return r, alerts, clock, usage, started, started_procs
+    return make
+
+
+def _age_switch(seconds: float) -> None:
+    f = ca.state_dir() / ca.SWITCHED_FILE
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.touch()
+    t = time.time() - seconds
+    os.utime(f, (t, t))
+
+
+def test_it_rotates_to_the_next_saved_account_at_the_limit(rotor) -> None:
+    r, alerts, clock, usage, started, _ = rotor()
+    usage["windows"] = [(99.9, None)]
+    _tick(r, clock)
+    assert started == []
+    usage["windows"] = [(100.0, None)]
+    _tick(r, clock)
+    assert started == ["b"]
+    assert [e for e, _ in alerts.sent] == ["rotate"]
+    assert not re.search(r"\b[abc]\b", alerts.sent[0][1])  # no account names
+
+
+def test_it_skips_unsaved_and_used_up_accounts_and_wraps(rotor) -> None:
+    r, alerts, clock, usage, started, _ = rotor(order=("c", "x", "a", "b"))
+    r._save_used_up({"b": clock.now + 7200})
+    usage["windows"] = [(100.0, None)]
+    _tick(r, clock)
+    assert started == ["c"]  # after a: b used up, round to c (x isn't saved)
+
+
+def test_a_used_up_mark_ends_at_its_reset(rotor) -> None:
+    r, alerts, clock, usage, started, _ = rotor(order=("a", "b"))
+    r._save_used_up({"b": clock.now + ca.USAGE_EVERY_S - 1})
+    usage["windows"] = [(100.0, None)]
+    _tick(r, clock)
+    assert started == ["b"]
+
+
+def test_none_free_means_no_switch_logged_once(rotor, capsys) -> None:
+    r, alerts, clock, usage, started, _ = rotor(order=("a", "b"))
+    r._save_used_up({"b": clock.now + 99999})
+    usage["windows"] = [(100.0, None)]
+    for _ in range(3):
+        _tick(r, clock)
+    assert started == [] and alerts.sent == []
+    assert capsys.readouterr().out.count("no account in AGENTS_ROTATE") == 1
+
+
+def test_the_live_account_is_marked_used_up_without_alert_accounts(rotor) -> None:
+    r, alerts, clock, usage, started, _ = rotor()
+    reset = clock.now + 5000
+    usage["windows"] = [(100.0, reset)]
+    _tick(r, clock)
+    assert r._used_up() == {"a": reset}
+
+
+def test_it_waits_the_least_time_after_any_switch(rotor) -> None:
+    r, alerts, clock, usage, started, _ = rotor(rotate_min_s=3600.0)
+    _age_switch(600)
+    usage["windows"] = [(100.0, None)]
+    _tick(r, clock)
+    assert started == []
+    _age_switch(3601)
+    _tick(r, clock)
+    assert started == ["b"]
+
+
+def test_one_switch_at_a_time_and_none_during_auth(rotor, monkeypatch) -> None:
+    r, alerts, clock, usage, started, procs = rotor()
+    usage["windows"] = [(100.0, None)]
+    _tick(r, clock)
+    _tick(r, clock)
+    assert started == ["b"]  # still running
+    procs[0].code = 0
+    monkeypatch.setattr(ca, "switching_since", lambda: 1.0)
+    _tick(r, clock)
+    assert started == ["b"]
+
+
+def test_a_failed_switch_stops_rotation_until_a_person_switches(rotor, capsys) -> None:
+    r, alerts, clock, usage, started, procs = rotor(rotate_min_s=0.0)
+    usage["windows"] = [(100.0, None)]
+    _tick(r, clock)
+    procs[0].code = 1
+    _tick(r, clock)
+    _tick(r, clock)
+    assert started == ["b"]
+    assert [e for e, _ in alerts.sent] == ["rotate", "rotate-failed"]
+    assert "auth exited 1" in capsys.readouterr().out
+    time.sleep(0.01)
+    _age_switch(0)  # a person ran `auth` since
+    _tick(r, clock)
+    assert started == ["b", "b"]
+
+
+def test_a_switch_records_its_time(auth_home: Path) -> None:
+    _login(auth_home, "uuid-a", "tok-a")
+    ca.save_live("a")
+    before = time.time() - 1
+    ca.put_live(ca.saved_accounts()["a"])
+    assert (ca.state_dir() / ca.SWITCHED_FILE).stat().st_mtime >= before
+
+
+def test_rotation_names_that_look_like_emails_turn_it_off(rot, capsys) -> None:
+    r, alerts, clock, usage = rot()
+    cfg = _cfg(Path("/nonexistent"), rotate=["me@example.com", "b"])
+    ca.UsageWatch(cfg, read=lambda: None)
+    out = capsys.readouterr().out
+    assert cfg.rotate == [] and "rotation is off" in out and "example" not in out
+
+
+def test_rotation_settings_load_from_the_config(tmp_path: Path) -> None:
+    conf = tmp_path / "config.env"
+    conf.write_text("AGENTS_ROTATE=W-1, w-2\nAGENTS_ROTATE_MIN_MINUTES=90\n")
+    cfg = ca.load_config(conf)
+    assert cfg.rotate == ["w-1", "w-2"] and cfg.rotate_min_s == 5400.0
+    conf.write_text("AGENTS_ROTATE_MIN_MINUTES=soon\n")
+    assert ca.load_config(conf).rotate_min_s == 3600.0
+
+
+def test_start_switch_runs_auth_apart(auth_home: Path, monkeypatch) -> None:
+    seen = {}
+
+    class P:
+        def __init__(self, argv, **kw):
+            seen.update(argv=argv, **kw)
+    monkeypatch.setattr(ca.subprocess, "Popen", P)
+    ca.start_switch("b")
+    assert seen["argv"][-2:] == ["auth", "b"] and seen["start_new_session"] is True
+    assert seen["stdin"] == ca.subprocess.DEVNULL
