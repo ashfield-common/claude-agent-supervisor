@@ -1789,3 +1789,140 @@ def test_the_token_is_never_in_an_alert_or_log(rot, capsys) -> None:
         _tick(r, clock)
     said = capsys.readouterr().out + "".join(t for _, t in alerts.sent)
     assert "secret" not in said and "tok-" not in said
+
+
+# --- the usage push (issue #13) ------------------------------------------------------
+
+PUSH_TOKEN = "ab" * 32
+
+
+class _PushOpener:
+    def __init__(self, exc=None) -> None:
+        self.exc, self.requests, self.timeouts = exc, [], []
+
+    def open(self, req, timeout=None):
+        self.requests.append(req)
+        self.timeouts.append(timeout)
+        if self.exc:
+            raise self.exc
+        import io
+        return io.BytesIO(b"secret reply body")
+
+
+def _pusher(tmp_path: Path, monkeypatch, *, accounts=(), url="https://inbox.invalid/push",
+            token=PUSH_TOKEN, mode=0o600):
+    monkeypatch.setattr(ca, "send_alert", _Alerts())
+    tf = tmp_path / "push.token"
+    if token is not None:
+        tf.write_text(token + "\n")
+        tf.chmod(mode)
+    cfg = _cfg(tmp_path, accounts=list(accounts), push_url=url, push_token_file=tf)
+    usage = {"windows": [(10.0, None)]}
+    clock = _Clock()
+    op = _PushOpener()
+    w = ca.UsageWatch(cfg, read=lambda: usage["windows"], clock=clock, push_opener=op)
+    return w, op, clock, usage
+
+
+def _pushed(op) -> list[dict]:
+    return [json.loads(r.data) for r in op.requests]
+
+
+def test_each_read_pushes_its_state_without_accounts(tmp_path: Path, monkeypatch) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    for windows in ([(10.0, None)], [(98.0, None), (5.0, None)], [(100.0, None)], None):
+        usage["windows"] = windows
+        _tick(w, clock)
+    assert [p["state"] for p in _pushed(op)] == [0, 1, 2, 3]
+    assert all(set(p) == {"generated", "state"} for p in _pushed(op))
+    assert _pushed(op)[0]["generated"] == int(clock.now - 3 * ca.USAGE_EVERY_S)
+    req = op.requests[0]
+    assert req.get_method() == "POST" and req.full_url == "https://inbox.invalid/push"
+    assert req.get_header("Authorization") == f"Bearer {PUSH_TOKEN}"
+    assert req.get_header("Content-type") == "application/json"
+    assert PUSH_TOKEN not in req.full_url and op.timeouts == [10.0] * 4
+
+
+def test_the_mark_follows_the_alert_setting(tmp_path: Path, monkeypatch) -> None:
+    assert ca.usage_state([(89.9, None)], 90.0) == 0
+    assert ca.usage_state([(90.0, None)], 90.0) == 1
+    assert ca.usage_state([(20.0, None), (100.0, None)], 90.0) == 2
+    assert ca.usage_state(None, 90.0) == 3
+
+
+def test_it_pushes_at_most_once_a_minute(tmp_path: Path, monkeypatch) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    w.push(0, 1000.0)
+    w.push(1, 1059.0)
+    w.push(2, 1060.0)
+    assert [p["state"] for p in _pushed(op)] == [0, 2]
+
+
+def test_no_token_file_means_no_push_logged_once(tmp_path: Path, monkeypatch, capsys) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch, token=None)
+    for _ in range(3):
+        _tick(w, clock)
+    assert op.requests == []
+    assert capsys.readouterr().out.count("not pushing") == 1
+
+
+def test_a_token_others_can_read_or_not_hex_is_refused(tmp_path: Path, monkeypatch,
+                                                       capsys) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch, mode=0o644)
+    _tick(w, clock)
+    (tmp_path / "x").mkdir()
+    w2, op2, clock2, _ = _pusher(tmp_path / "x", monkeypatch, token="not-a-token")
+    _tick(w2, clock2)
+    out = capsys.readouterr().out
+    assert op.requests == [] and op2.requests == []
+    assert "mode 600" in out and "64 hex" in out and PUSH_TOKEN not in out
+
+
+def test_a_fixed_token_file_is_picked_up_without_a_restart(tmp_path: Path, monkeypatch) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch, token=None)
+    _tick(w, clock)
+    tf = w.cfg.push_token_file
+    tf.write_text(PUSH_TOKEN)
+    tf.chmod(0o600)
+    _tick(w, clock)
+    assert len(op.requests) == 1
+
+
+def test_a_failed_push_logs_its_type_only(tmp_path: Path, monkeypatch, capsys) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    op.exc = OSError(f"refused {PUSH_TOKEN} with a reply body")
+    _tick(w, clock)
+    out = capsys.readouterr().out
+    assert "usage push: failed (OSError)" in out
+    assert PUSH_TOKEN not in out and "reply" not in out
+
+
+def test_a_plain_http_push_url_turns_the_push_off(tmp_path: Path, monkeypatch, capsys) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch, url="http://inbox.invalid/push")
+    _tick(w, clock)
+    assert op.requests == [] and "isn't https://" in capsys.readouterr().out
+
+
+def test_the_push_carries_no_account_name(rot, tmp_path: Path, monkeypatch) -> None:
+    r, alerts, clock, usage = rot()
+    tf = tmp_path / "push.token"
+    tf.write_text(PUSH_TOKEN)
+    tf.chmod(0o600)
+    r.cfg.push_url, r.cfg.push_token_file = "https://inbox.invalid/push", tf
+    r.push_opener = op = _PushOpener()
+    usage["windows"] = [(99.0, None)]
+    _tick(r, clock)
+    assert [p["state"] for p in _pushed(op)] == [1]
+    assert alerts.sent and alerts.sent[0][0] == "usage-high"
+    assert b"uuid-" not in op.requests[0].data and b'"a"' not in op.requests[0].data
+
+
+def test_the_push_settings_load_from_the_config(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    conf = tmp_path / "config.env"
+    conf.write_text("AGENTS_USAGE_PUSH_URL=https://inbox.invalid/push\n"
+                    "AGENTS_USAGE_PUSH_TOKEN_FILE=~/t/push.token\n")
+    cfg = ca.load_config(conf)
+    assert cfg.push_url == "https://inbox.invalid/push"
+    assert cfg.push_token_file == tmp_path / "t/push.token"
+    assert "AGENTS_USAGE_PUSH_URL" not in cfg.session_env
