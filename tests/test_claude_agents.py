@@ -1840,6 +1840,7 @@ def test_each_read_pushes_its_state_without_accounts(tmp_path: Path, monkeypatch
     assert req.get_method() == "POST" and req.full_url == "https://inbox.invalid/push"
     assert req.get_header("Authorization") == f"Bearer {PUSH_TOKEN}"
     assert req.get_header("Content-type") == "application/json"
+    assert req.get_header("User-agent") == "claude-agents"
     assert PUSH_TOKEN not in req.full_url and op.timeouts == [10.0] * 4
 
 

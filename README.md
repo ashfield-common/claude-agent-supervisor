@@ -264,7 +264,8 @@ supervisor's user's and mode 600, and belongs on encrypted storage. It is
 read at each push, so a token put in place later is picked up without a
 restart. Without a usable file nothing is sent, which is logged once. The
 token goes in the `Authorization` header only, through no proxy and following
-no redirect, with a 10-second timeout and at most one push a minute. A
+no redirect, with a 10-second timeout, as `User-Agent: claude-agents` (the inbox's tunnel
+refuses urllib's default), and at most one push a minute. A
 failed push is logged by its type only, never the token or the reply.
 
 **Background forks.** Interrupting an agent at its terminal (Ctrl-C twice)
