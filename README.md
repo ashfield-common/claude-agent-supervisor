@@ -273,7 +273,8 @@ no account is free, nothing happens beyond the usage alert. A name that
 looks like a login email turns rotation off at start. Until a switch back
 to an account used before, after hours away, has been shown to need no new
 login, list only accounts not used since they were last saved;
-`trials/switch-back.sh` is that test, in a scratch `HOME`. Unset: off.
+`trials/switch-back.sh` is that test, in a scratch `HOME` on encrypted storage
+(it deletes the scratch `HOME`, both logins with it, when it ends). Unset: off.
 
 **Pushing the usage state.** With `AGENTS_USAGE_PUSH_URL` (an `https://`
 URL; any other turns it off with a log line), each usage read, every 5
