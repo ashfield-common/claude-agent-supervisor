@@ -2190,7 +2190,9 @@ class UsageWatch:
         req = urllib.request.Request(
             self.cfg.push_url, method="POST",
             data=json.dumps({"generated": int(now), "state": state}).encode(),
-            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json",
+                     # The inbox's tunnel refuses urllib's default agent (403).
+                     "User-Agent": "claude-agents"})
         try:
             with (self.push_opener or _usage_opener()).open(req, timeout=PUSH_TIMEOUT_S):
                 pass
