@@ -251,6 +251,30 @@ like a login email turns the alerts off at start, with a log line that
 doesn't print it: save the accounts under plain names (`claude-agents auth
 work-1`). Unset: no reads.
 
+**Rotating at the limit.** With `AGENTS_ROTATE` (saved account names, in
+order), a usage read that finds any window at 100% switches every agent to
+the next account in that list after the live one, round the end. That
+account must be saved and not marked used up. An account is marked used up
+when a read sees it at `AGENTS_USAGE_ALERT_AT` while live, until that
+window's reset time (an hour if the read gave none). An account never read
+counts as free. The switch is `claude-agents auth NAME`, started as a
+process of its own with its output in the state directory's `rotate.log`:
+the same stop, save, swap, restart and check a person gets. It never logs
+in.
+
+It doesn't rotate within `AGENTS_ROTATE_MIN_MINUTES` (default 60) of the
+last switch, whether that was by hand or by rotation, so two accounts near
+the limit don't alternate. It doesn't rotate while an `auth` is running. A
+switch that fails (`auth` exits non-zero, for instance because an agent
+stopped at a login prompt) is alerted (`rotate-failed`), and there is no
+more rotation until a person switches with `auth`. Each switch is alerted
+(`rotate`) without account names; the names are logged on the host only. If
+no account is free, nothing happens beyond the usage alert. A name that
+looks like a login email turns rotation off at start. Until a switch back
+to an account used before, after hours away, has been shown to need no new
+login, list only accounts not used since they were last saved;
+`trials/switch-back.sh` is that test, in a scratch `HOME`. Unset: off.
+
 **Pushing the usage state.** With `AGENTS_USAGE_PUSH_URL` (an `https://`
 URL; any other turns it off with a log line), each usage read, every 5
 minutes, also POSTs `{"generated": <unix seconds>, "state": N}` there, with
@@ -264,8 +288,8 @@ supervisor's user's and mode 600, and belongs on encrypted storage. It is
 read at each push, so a token put in place later is picked up without a
 restart. Without a usable file nothing is sent, which is logged once. The
 token goes in the `Authorization` header only, through no proxy and following
-no redirect, with a 10-second timeout, as `User-Agent: claude-agents` (the inbox's tunnel
-refuses urllib's default), and at most one push a minute. A
+no redirect, with a 10-second timeout, as `User-Agent: claude-agents` (the
+inbox's tunnel refuses urllib's default), and at most one push a minute. A
 failed push is logged by its type only, never the token or the reply.
 
 **Background forks.** Interrupting an agent at its terminal (Ctrl-C twice)
