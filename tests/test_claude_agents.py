@@ -1927,3 +1927,109 @@ def test_the_push_settings_load_from_the_config(tmp_path: Path, monkeypatch) -> 
     assert cfg.push_url == "https://inbox.invalid/push"
     assert cfg.push_token_file == tmp_path / "t/push.token"
     assert "AGENTS_USAGE_PUSH_URL" not in cfg.session_env
+
+
+# Claude Code 2.1.33x draws the account dialog unnumbered: only the
+# arrow keys and Enter choose, and the footer is new too.
+RULE = "─" * 60 + "\n"
+NEW_DIALOG = (" ⏺ earlier work\n\n" + RULE +
+              "  This session belongs to another account\n\n"
+              "  Started as    old@example.com\n"
+              "  Logged in as  new@example.com\n\n"
+              "  ❯ Exit Claude Code\n"
+              "    Change login\n"
+              "    Copy to new@example.com and continue\n"
+              "    Continue, and don't ask again for old@example.com → new@example.com\n\n\n"
+              "  Enter to confirm · Esc to exit\n")
+
+
+def _cursor_on(screen: str, words: str) -> str:
+    """The same dialog with the cursor moved to the choice starting ``words``."""
+    lines = [("    " + line.lstrip(" ❯")) if line.lstrip().startswith("❯") else line
+             for line in screen.split("\n")]
+    return "\n".join(("  ❯ " + line.strip()) if line.strip().startswith(words) else line
+                     for line in lines)
+
+
+NEW_AT_DONT_ASK = _cursor_on(NEW_DIALOG, "Continue, and")
+NEW_NO_DONT_ASK = NEW_DIALOG.replace(
+    "    Continue, and don't ask again for old@example.com → new@example.com\n", "")
+
+
+def test_the_unnumbered_account_dialog_is_seen_and_its_choices_found() -> None:
+    block = ca.account_dialog(NEW_DIALOG)
+    assert block is not None and block[0] == "This session belongs to another account"
+    assert block[ca._choice(block, ca.DONT_ASK)].startswith("Continue, and don't ask again")
+    assert block[ca._choice(block, ca.COPY)].startswith("Copy to new@example.com")
+    assert ca.waiting_prompt(NEW_DIALOG).startswith("This session belongs to another account")
+    # Quoted in the conversation, with the prompt below it: not a dialog.
+    assert ca.account_dialog("⏺ It showed:\n" + NEW_DIALOG + "\n> \n  ? for shortcuts\n") is None
+
+
+def test_settle_moves_the_cursor_to_dont_ask_then_confirms(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    panes = _Panes(monkeypatch, {a.sid: [NEW_DIALOG, NEW_AT_DONT_ASK, "> \n", BACK]})
+    lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert ok, lines
+    assert [k for _, k in panes.keys][:2] == [("Down", "Down", "Down"), ("Enter",)]
+    assert panes.stopped == [a.sid]                    # once, so remote control starts
+    assert panes.keys[-1] == (a.sid, ("Enter",)) and panes.keys[-2][1] == (ca.WAKE,)
+    assert lines == [f"Builder ({a.sid}): remote control yes; back at work, woken"]
+
+
+def test_settle_never_presses_enter_before_the_cursor_is_seen_on_the_choice(
+        home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    panes = _Panes(monkeypatch, {a.sid: [NEW_DIALOG]})   # the cursor never moves
+    lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert not ok
+    assert all(k[0] == "Down" for _, k in panes.keys) and len(panes.keys) == ca.MOVES + 1
+    assert ca.read_json(a.json_path)["stopped"] is True
+    assert "couldn't move the account dialog's cursor" in lines[0]
+
+
+def test_settle_moves_to_copy_when_there_is_no_dont_ask(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    _conversation(a.real, a.sid, age=60)
+    new = str(uuid.uuid4())
+    at_copy = _cursor_on(NEW_NO_DONT_ASK, "Copy to")
+    panes = _Panes(monkeypatch, {a.sid: [NEW_NO_DONT_ASK, at_copy, "> \n"], new: [BACK]})
+    _copying(monkeypatch, panes, a, new, key="Enter")
+    lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert ok, lines
+    assert [k for _, k in panes.keys][:2] == [("Down", "Down"), ("Enter",)]
+    assert (cfg.root / f"{new}.json").exists()
+
+
+def test_settle_confirms_an_unnumbered_go_back_continue(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    confirm = (RULE + "  Continue under the new account?\n\n  ❯ Go Back\n    Continue\n\n"
+               "  Enter to confirm · Esc to exit\n")
+    at_continue = confirm.replace("❯ Go Back\n    Continue", "  Go Back\n  ❯ Continue")
+    panes = _Panes(monkeypatch, {a.sid: [NEW_AT_DONT_ASK, confirm, at_continue, "> \n", BACK]})
+    lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert ok, lines
+    assert [k for _, k in panes.keys][:3] == [("Enter",), ("Down",), ("Enter",)]
+
+
+def test_the_unnumbered_dialog_outside_a_switch_stops_the_agent(auth_home: Path,
+                                                                monkeypatch) -> None:
+    cfg = _cfg(auth_home, alert_cmd="true", host="host1")
+    a = _agent(auth_home, "reviewer")
+    alerts = _Alerts()
+    monkeypatch.setattr(ca, "send_alert", alerts)
+    monkeypatch.setattr(ca, "screen", lambda sid: NEW_DIALOG)
+    assert ca.Supervisor(cfg)._account_dialog(a)
+    assert alerts.sent[0][0] == "account-dialog"
+
+
+def test_an_unnumbered_permission_dialog_counts_as_waiting() -> None:
+    text = (RULE + "  Bash command\n\n    rm -rf build\n\n  Do you want to proceed?\n"
+            "  ❯ Yes\n    No, and tell Claude what to do differently\n\n"
+            "  Enter to confirm · Esc to exit\n")
+    assert "rm -rf build" in ca.waiting_prompt(text)
+    assert ca.waiting_prompt("⏺ done\n\n> \n  ? for shortcuts\n") is None
