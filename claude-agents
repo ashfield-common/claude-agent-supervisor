@@ -692,8 +692,14 @@ def start(agent: Agent, cfg: Config) -> None:
 # Control does not pass every dialog on to the app (auto mode's "N consecutive
 # actions were blocked" confirmation, for one), so an unattended agent can sit
 # at one for hours with nothing to show for it anywhere but its terminal.
-_CHOICE = re.compile(r"^\s*[❯>]\s*1\.\s")
-_FOOTER = "Esc to cancel"
+#
+# Claude Code drew its choices numbered ("❯ 1. Yes", "Esc to cancel") up to
+# 2.1.28x. 2.1.33x draws some unnumbered ("❯ Yes", "Enter to confirm · Esc to
+# exit"), and those can only be chosen with the arrow keys (see _select).
+_CHOICE = re.compile(r"^\s*(?:[❯>]\s*1\.\s|❯\s*[^\s\d])")
+_CURSOR = re.compile(r"^\s*[❯>]\s*\S")
+_NUMBERED = re.compile(r"^\W*(\d)\.\s")
+_FOOTER = re.compile(r"Esc to cancel|Enter to confirm|Esc to exit")
 _PROMPT = re.compile(r"^\s*(>|❯)(\s|$)|for shortcuts")
 _RULE = re.compile(r"^\s*[─━]{10,}")
 
@@ -805,7 +811,7 @@ def dialog_block(text: str | None) -> list[str] | None:
     # The footer is at the bottom (at most 2 lines below it, none a prompt):
     # a dialog replaces the prompt, so one quoted in the conversation, with
     # the prompt below it, isn't one.
-    footer = next((i for i in range(len(lines) - 1, -1, -1) if _FOOTER in lines[i]), None)
+    footer = next((i for i in range(len(lines) - 1, -1, -1) if _FOOTER.search(lines[i])), None)
     if footer is None or len(lines) - 1 - footer > 2 or any(
             _PROMPT.match(line) for line in lines[footer + 1:]):
         return None
@@ -1797,10 +1803,12 @@ def _auth(cfg: Config, args) -> list | None:
 # known to be safe to clear inside its own switch, and reports the rest.
 
 ACCOUNT_DIALOG = "This session belongs to another account"
-DONT_ASK = re.compile(r"^\W*(\d)\.\s.*don.t ask again", re.IGNORECASE)
-CONTINUE = re.compile(r"^\W*(\d)\.\s+Continue\b", re.IGNORECASE)
-COPY = re.compile(r"^\W*(\d)\.\s+Copy to\b.*\band continue\b", re.IGNORECASE)
-GO_BACK = re.compile(r"^\W*\d\.\s+Go Back\b", re.IGNORECASE)
+# Each choice with or without its number (see _CHOICE).
+DONT_ASK = re.compile(r"^\W*(?:(\d)\.\s+)?\w.*don.t ask again", re.IGNORECASE)
+CONTINUE = re.compile(r"^\W*(?:(\d)\.\s+)?Continue\b", re.IGNORECASE)
+COPY = re.compile(r"^\W*(?:(\d)\.\s+)?Copy to\b.*\band continue\b", re.IGNORECASE)
+GO_BACK = re.compile(r"^\W*(?:\d\.\s+)?Go Back\b", re.IGNORECASE)
+MOVES = 12  # cursor moves allowed per agent before settle gives up on a dialog
 FEEDBACK_DRAFT = re.compile(r"^\s*You have \d+ unsent feedback drafts?\b.*Esc to discard",
                             re.IGNORECASE)
 SETTLE_S = 240.0
@@ -1818,6 +1826,35 @@ def _option(block: list[str], pattern: re.Pattern) -> str | None:
     return None
 
 
+def _choice(block: list[str], pattern: re.Pattern) -> int | None:
+    """The line of the dialog's choice that ``pattern`` matches: among the
+    numbered lines when the dialog numbers its choices, else among the lines
+    after its title (the first line). The title can share a choice's words
+    ("Continue under the new account?")."""
+    numbered = any(_NUMBERED.match(line) for line in block)
+    return next((i for i, line in enumerate(block) if i > 0 and pattern.match(line)
+                 and (not numbered or _NUMBERED.match(line))), None)
+
+
+def _select(sid: str, block: list[str], i: int) -> bool:
+    """Choose line ``i`` of the dialog ``block``: its digit when numbered,
+    else Enter if the cursor is on it. Otherwise move the cursor towards it
+    and return False: the caller looks at the screen again, and presses
+    Enter only once the cursor is seen on the choice (a choice that wraps
+    onto two lines makes the count of moves approximate)."""
+    if m := _NUMBERED.match(block[i]):
+        _keys(sid, m.group(1))
+        return True
+    cur = next((j for j, line in enumerate(block) if _CURSOR.match(line)), None)
+    if cur is None:
+        return False
+    if cur == i:
+        _keys(sid, "Enter")
+        return True
+    _keys(sid, *(["Down" if i > cur else "Up"] * abs(i - cur)))
+    return False
+
+
 def account_dialog(text: str | None) -> list[str] | None:
     """The dialog block when the screen's dialog is Claude Code's "This
     session belongs to another account": its title, the block's first line
@@ -1832,7 +1869,7 @@ def account_dialog(text: str | None) -> list[str] | None:
 def confirm_dialog(text: str | None) -> list[str] | None:
     """The dialog block when it offers Go Back and Continue."""
     block = dialog_block(text)
-    return block if block and _option(block, CONTINUE) and any(
+    return block if block and _choice(block, CONTINUE) is not None and any(
         GO_BACK.match(line) for line in block) else None
 
 
@@ -1879,7 +1916,7 @@ def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
     per agent, all back). Each agent moved onto a copy is added to
     ``copied`` as (its new Agent, its old session ID)."""
     agents = list(agents)
-    st = {a.sid: {"tries": 0, "restarted": False, "done": None, "before": None,
+    st = {a.sid: {"tries": 0, "moves": 0, "restarted": False, "done": None, "before": None,
                   "copied": None} for a in agents}
     end = clock() + wait
     while clock() < end and any(v["done"] is None for v in st.values()):
@@ -1904,27 +1941,38 @@ def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
                     st[b.sid] = v
                     continue
             if (block := account_dialog(text)) is not None:
-                digit = _option(block, DONT_ASK)
-                copy = None if digit else _option(block, COPY)
-                if digit and v["tries"] < TRIES:
-                    v["tries"] += 1
-                    _keys(a.sid, digit)
-                    log(f"{a.name}: answered the account dialog with \"don't ask again\"")
-                elif copy and v["tries"] < TRIES:
-                    v["tries"] += 1
-                    if v["before"] is None:
-                        v["before"] = _sessions(a.real)
-                    _keys(a.sid, copy)
-                    log(f"{a.name}: answered the account dialog with \"copy and continue\"")
-                elif not digit and not copy:
+                how, want = "don't ask again", _choice(block, DONT_ASK)
+                if want is None:
+                    how, want = "copy and continue", _choice(block, COPY)
+                if want is None or v["moves"] > MOVES:
                     a.update(stopped=True)
                     stop(a.sid)
                     v["done"] = ("stopped: Claude Code's account dialog offers neither \"don't "
-                                 "ask again\" nor a copy (a person's call)")
+                                 "ask again\" nor a copy (a person's call)" if want is None else
+                                 "stopped: couldn't move the account dialog's cursor to "
+                                 f"\"{how}\" (a person's call)")
+                elif v["tries"] < TRIES:
+                    if how == "copy and continue" and v["before"] is None:
+                        v["before"] = _sessions(a.real)
+                    if _select(a.sid, block, want):
+                        v["tries"] += 1
+                        log(f"{a.name}: answered the account dialog with \"{how}\"")
+                    else:
+                        v["moves"] += 1
                 continue
             if (block := confirm_dialog(text)) and v["tries"] and v["tries"] < TRIES:
-                v["tries"] += 1
-                _keys(a.sid, _option(block, CONTINUE))
+                want = _choice(block, CONTINUE)
+                if want is None or v["moves"] > MOVES:
+                    a.update(stopped=True)
+                    stop(a.sid)
+                    v["done"] = ("stopped: Claude Code's confirmation offers no \"Continue\" "
+                                 "(a person's call)" if want is None else
+                                 "stopped: couldn't move the confirmation's cursor to "
+                                 "\"Continue\" (a person's call)")
+                elif _select(a.sid, block, want):
+                    v["tries"] += 1
+                else:
+                    v["moves"] += 1
                 continue
             if feedback_draft(text) and v["tries"] < TRIES:
                 v["tries"] += 1
