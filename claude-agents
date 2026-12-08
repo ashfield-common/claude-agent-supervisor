@@ -1935,7 +1935,15 @@ def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
                         v["moves"] += 1
                 continue
             if (block := confirm_dialog(text)) and v["tries"] and v["tries"] < TRIES:
-                if _select(a.sid, block, _choice(block, CONTINUE)):
+                want = _choice(block, CONTINUE)
+                if want is None or v["moves"] > MOVES:
+                    a.update(stopped=True)
+                    stop(a.sid)
+                    v["done"] = ("stopped: Claude Code's confirmation offers no \"Continue\" "
+                                 "(a person's call)" if want is None else
+                                 "stopped: couldn't move the confirmation's cursor to "
+                                 "\"Continue\" (a person's call)")
+                elif _select(a.sid, block, want):
                     v["tries"] += 1
                 else:
                     v["moves"] += 1
