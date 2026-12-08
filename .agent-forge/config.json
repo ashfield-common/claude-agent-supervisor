@@ -67,5 +67,52 @@
         ]
       }
     ]
+  },
+  "relay": {
+    "url": "http://127.0.0.1:8788"
+  },
+  "router": {},
+  "receiver": {
+    "address": "0.0.0.0",
+    "port": 8793,
+    "path": "/claude-agent-supervisor-hook",
+    "secret_file": "~/.config/agent-forge/claude-agent-supervisor/receiver-secret",
+    "ticks": {
+      "pull_request": [
+        [
+          "forge-pr-check",
+          "--post"
+        ],
+        [
+          "forge-merger"
+        ]
+      ],
+      "pull_request_review": [
+        [
+          "forge-merger"
+        ]
+      ],
+      "status": [
+        [
+          "forge-merger"
+        ]
+      ],
+      "check_suite": [
+        [
+          "forge-merger"
+        ]
+      ],
+      "push": [
+        [
+          "forge-merger"
+        ]
+      ]
+    },
+    "route": [
+      "forge-router",
+      "--send",
+      "--only",
+      "{items}"
+    ]
   }
 }
