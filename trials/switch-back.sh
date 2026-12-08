@@ -4,7 +4,7 @@
 #
 # Runs in a scratch HOME, so it touches no running agent and no saved login
 # of the host's own: the two logins in it are fresh ones, made once by hand.
-# Run it only where /home is on encrypted storage (corp #462): the logins sit
+# Run it only where /home is on encrypted storage: the logins sit
 # on disk until it ends. `run` deletes the scratch HOME, both logins with it,
 # when it ends, whatever the outcome; `clean` does that by hand.
 #
