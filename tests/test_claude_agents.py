@@ -1034,7 +1034,17 @@ def auth_home(home: Path, monkeypatch) -> Path:
     monkeypatch.setattr(ca, "other_claudes", lambda cfg: [])
     # No tmux here: the check after a switch has its own tests.
     monkeypatch.setattr(ca, "settle", lambda agents, **kw: ([], True))
+    # A person at a terminal, unless a test says otherwise.
+    monkeypatch.setattr(ca.sys, "stdin", _Tty(True))
     return home
+
+
+class _Tty:
+    def __init__(self, tty: bool) -> None:
+        self.tty = tty
+
+    def isatty(self) -> bool:
+        return self.tty
 
 
 @pytest.mark.parametrize("bad", ["../x", ".x", "-x", "a/b", "a b", "", "x" * 65, "x\n"])
@@ -2177,6 +2187,26 @@ def test_a_failed_switch_stops_rotation_until_a_person_switches(rotor, capsys) -
     assert started == ["b", "b"]
 
 
+def test_a_failed_switch_holds_across_a_restart(rotor) -> None:
+    r, alerts, clock, usage, started, procs = rotor(rotate_min_s=0.0)
+    usage["windows"] = [(100.0, None)]
+    _age_switch(60)
+    _tick(r, clock)
+    procs[0].code = 1
+    _tick(r, clock)
+    r2, _, clock2, usage2, _, _ = rotor(rotate_min_s=0.0)
+    usage2["windows"] = [(100.0, None)]
+    _tick(r2, clock2)
+    assert started == ["b"]
+
+
+def test_no_switch_by_hand_alert_while_rotating(rotor) -> None:
+    r, alerts, clock, usage, started, _ = rotor(accounts=("a", "b", "c"))
+    usage["windows"] = [(100.0, None)]
+    _tick(r, clock)
+    assert started == ["b"] and [e for e, _ in alerts.sent] == ["rotate"]
+
+
 def test_a_switch_records_its_time(auth_home: Path) -> None:
     _login(auth_home, "uuid-a", "tok-a")
     ca.save_live("a")
@@ -2212,3 +2242,27 @@ def test_start_switch_runs_auth_apart(auth_home: Path, monkeypatch) -> None:
     ca.start_switch("b")
     assert seen["argv"][-2:] == ["auth", "b"] and seen["start_new_session"] is True
     assert seen["stdin"] == ca.subprocess.DEVNULL
+
+
+def test_auth_without_a_terminal_never_logs_in(auth_home: Path, monkeypatch, capsys) -> None:
+    _login(auth_home, "uuid-a", "tok-a")
+    ca.save_live("a")
+    monkeypatch.setattr(ca.sys, "stdin", _Tty(False))
+    ran = []
+    monkeypatch.setattr(ca.subprocess, "run", lambda *a, **k: ran.append(a))
+    with pytest.raises(SystemExit, match="needs a terminal"):
+        ca.cmd_auth(_cfg(auth_home), _args(name="new-one"))
+    assert ran == [] and _live_name() == "a"  # no `claude auth login`; nothing changed
+    with pytest.raises(SystemExit, match="needs a terminal"):
+        ca.cmd_auth(_cfg(auth_home), _args(name="a", action="force"))
+
+
+def test_auth_without_a_terminal_still_swaps_a_saved_login(auth_home: Path,
+                                                          monkeypatch) -> None:
+    _login(auth_home, "uuid-b", "tok-b")
+    ca.save_live("b")
+    _login(auth_home, "uuid-a", "tok-a")
+    ca.save_live("a")
+    monkeypatch.setattr(ca.sys, "stdin", _Tty(False))
+    ca.cmd_auth(_cfg(auth_home), _args(name="b"))
+    assert _live_name() == "b"

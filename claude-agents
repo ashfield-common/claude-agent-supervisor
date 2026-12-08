@@ -1735,6 +1735,11 @@ def _auth(cfg: Config, args) -> list | None:
     action = getattr(args, "action", None)
     if action == "delete":
         return _auth_delete(cfg, name)
+    if (name not in saved_accounts() or action == "force") and not sys.stdin.isatty():
+        # Rotation's `auth` (stdin from /dev/null) only ever swaps in a saved
+        # login: no login prompt or URL from a process nobody sees, and no
+        # agent stopped for it.
+        sys.exit(f"claude-agents: logging in as {name} needs a terminal; nothing changed")
     agents = [a for a in list_agents(cfg.root) if not a.meta.get("stopped")]
     agents_ok, cleared, prev = True, False, None
     mark_switching(True)
@@ -2135,6 +2140,8 @@ ACCOUNTS_FILE = "accounts.json"
 SWITCHED_FILE = "switched"
 # Where rotation's own `auth` writes its output.
 ROTATE_LOG = "rotate.log"
+# Touched when rotation's switch fails: no more until a later switch.
+ROTATE_FAILED = "rotate-failed"
 PUSH_TIMEOUT_S = 10.0
 PUSH_MIN_GAP_S = 60.0
 PUSH_TOKEN_RE = re.compile(r"[0-9a-f]{64}")
@@ -2229,7 +2236,6 @@ class UsageWatch:
                 "account names; rotation is off (save them under plain names with `auth`)")
             cfg.rotate = []
         self.switch = None  # rotation's running `auth`
-        self.failed_at: float | None = None  # when its last switch failed
 
     def _once(self, event: str, key: str, text: str) -> None:
         if key not in self.said and send_alert(self.cfg, None, event, text):
@@ -2287,11 +2293,17 @@ class UsageWatch:
         except Exception as exc:  # noqa: BLE001 - its type only, never its text
             log(f"usage push: failed ({type(exc).__name__})")
 
-    def _switched_at(self) -> float | None:
+    # The switch files' times are the wall clock's (file mtimes), so they are
+    # compared with time.time(); used-up marks are the usage read's, by clock.
+    @staticmethod
+    def _mtime(name: str) -> float | None:
         try:
-            return (state_dir() / SWITCHED_FILE).stat().st_mtime
+            return (state_dir() / name).stat().st_mtime
         except OSError:
             return None
+
+    def _switched_at(self) -> float | None:
+        return self._mtime(SWITCHED_FILE)
 
     def _watch_switch(self) -> None:
         """Note how rotation's last `auth` ended, once it has."""
@@ -2299,7 +2311,8 @@ class UsageWatch:
             return
         self.switch = None
         if code:
-            self.failed_at = time.time()
+            state_dir().mkdir(parents=True, exist_ok=True)
+            (state_dir() / ROTATE_FAILED).touch()  # kept across restarts
             log(f"rotation: the switch failed (auth exited {code}; see {ROTATE_LOG}); "
                 "no more rotation until a person switches with `auth`")
             send_alert(self.cfg, None, "rotate-failed",
@@ -2314,10 +2327,11 @@ class UsageWatch:
         if switching_since() is not None:
             return
         switched = self._switched_at()
-        if self.failed_at is not None:
-            if switched is None or switched <= self.failed_at:
+        failed = self._mtime(ROTATE_FAILED)
+        if failed is not None:
+            if switched is None or switched <= failed:
                 return
-            self.failed_at = None  # a person has switched since
+            (state_dir() / ROTATE_FAILED).unlink(missing_ok=True)  # a person switched since
         if switched is not None and time.time() - switched < self.cfg.rotate_min_s:
             self._log_once("rotate-soon", "rotation: at the limit, but the last switch was "
                            "under AGENTS_ROTATE_MIN_MINUTES ago; waiting")
@@ -2376,7 +2390,8 @@ class UsageWatch:
             self._mark_used(windows, now)
         if self.cfg.rotate and windows is not None:
             self.rotate(windows, now)
-        if not self.cfg.accounts:
+        # A switch rotation has under way makes "switch by hand" wrong.
+        if not self.cfg.accounts or self.switch is not None:
             return
         if windows is None:
             self.unknown_since = self.unknown_since or now
