@@ -41,3 +41,9 @@ Facts it depends on (Claude Code 2.1.281; re-check on upgrades):
   before they first run, which is why the layout can be keyed by them.
 - The session file's `name` follows `/rename` and renames made in the app;
   the supervisor copies it into the agent's JSON.
+- Dialogs: up to 2.1.28x the choices were numbered (`❯ 1. Yes`) over the
+  footer `Esc to cancel`. 2.1.33x draws some unnumbered (`❯ Yes`) over
+  `Enter to confirm · Esc to exit`, among them "This session belongs to
+  another account", which every `auth` switch meets. An unnumbered choice
+  can only be reached with the arrow keys, so `settle` moves the cursor
+  and presses Enter only once it sees the cursor on the choice.
