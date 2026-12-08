@@ -1966,6 +1966,22 @@ def test_the_unnumbered_account_dialog_is_seen_and_its_choices_found() -> None:
     assert ca.account_dialog("⏺ It showed:\n" + NEW_DIALOG + "\n> \n  ? for shortcuts\n") is None
 
 
+# Claude Code 2.1.34x tops the dialog with a rule of "▔", not "─". Missing
+# it took the channel lines above as the dialog's title, so the dialog was
+# never seen and the agent sat at it until settle gave up.
+EIGHTHS_DIALOG = ("← xmpp: alice in agents: From: Alice…\n"
+                  "  ⎿  You've hit your weekly limit\n"
+                  "← xmpp: bob (direct): From: Bob…\n"
+                  + NEW_DIALOG.split(RULE, 1)[1].join(["▔" * 60 + "\n", ""]))
+
+
+def test_the_account_dialog_under_a_rule_of_eighths_is_seen() -> None:
+    block = ca.account_dialog(EIGHTHS_DIALOG)
+    assert block is not None and block[0] == "This session belongs to another account"
+    assert block[ca._choice(block, ca.DONT_ASK)].startswith("Continue, and don't ask again")
+    assert not any("xmpp" in line for line in block)
+
+
 def test_settle_moves_the_cursor_to_dont_ask_then_confirms(home: Path, monkeypatch) -> None:
     cfg = _cfg(home)
     a = ca.create(cfg, "Builder")
