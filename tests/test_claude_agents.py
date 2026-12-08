@@ -2016,6 +2016,22 @@ def test_settle_confirms_an_unnumbered_go_back_continue(home: Path, monkeypatch)
     assert [k for _, k in panes.keys][:3] == [("Enter",), ("Down",), ("Enter",)]
 
 
+def test_settle_stops_when_the_confirmation_cursor_never_reaches_continue(
+        home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    confirm = (RULE + "  Continue under the new account?\n\n  ❯ Go Back\n    Continue\n\n"
+               "  Enter to confirm · Esc to exit\n")
+    panes = _Panes(monkeypatch, {a.sid: [NEW_AT_DONT_ASK, confirm]})  # the cursor never moves
+    lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert not ok
+    keys = [k for _, k in panes.keys]
+    assert keys[0] == ("Enter",)                       # the account dialog's choice
+    assert all(k == ("Down",) for k in keys[1:]) and len(keys) == 1 + ca.MOVES + 1
+    assert ca.read_json(a.json_path)["stopped"] is True
+    assert "couldn't move the confirmation's cursor" in lines[0]
+
+
 def test_the_unnumbered_dialog_outside_a_switch_stops_the_agent(auth_home: Path,
                                                                 monkeypatch) -> None:
     cfg = _cfg(auth_home, alert_cmd="true", host="host1")
