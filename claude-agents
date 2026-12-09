@@ -682,7 +682,9 @@ _CURSOR = re.compile(r"^\s*[❯>]\s*\S")
 _NUMBERED = re.compile(r"^\W*(\d)\.\s")
 _FOOTER = re.compile(r"Esc to cancel|Enter to confirm|Esc to exit")
 _PROMPT = re.compile(r"^\s*(>|❯)(\s|$)|for shortcuts")
-_RULE = re.compile(r"^\s*[─━]{10,}")
+# Claude Code draws the line above a dialog as ─ or ━, and in 2.1.33x
+# sometimes as ▔ (upper one-eighth block).
+_RULE = re.compile(r"^\s*[─━▔]{10,}")
 
 
 def screen(name: str) -> str | None:
