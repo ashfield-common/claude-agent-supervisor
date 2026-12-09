@@ -1966,6 +1966,16 @@ def test_the_unnumbered_account_dialog_is_seen_and_its_choices_found() -> None:
     assert ca.account_dialog("⏺ It showed:\n" + NEW_DIALOG + "\n> \n  ? for shortcuts\n") is None
 
 
+def test_the_account_dialog_under_an_upper_block_rule_is_seen() -> None:
+    # The rule above the dialog can be ▔, with the conversation above it:
+    # the block must start at that rule, not at the conversation.
+    screen = ("  ⎿  You've hit your limit\n" * 3 +
+              NEW_DIALOG.replace(RULE, "▔" * 60 + "\n"))
+    block = ca.account_dialog(screen)
+    assert block is not None and block[0] == "This session belongs to another account"
+    assert block[ca._choice(block, ca.DONT_ASK)].startswith("Continue, and don't ask again")
+
+
 def test_settle_moves_the_cursor_to_dont_ask_then_confirms(home: Path, monkeypatch) -> None:
     cfg = _cfg(home)
     a = ca.create(cfg, "Builder")
