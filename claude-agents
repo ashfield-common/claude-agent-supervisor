@@ -694,7 +694,9 @@ def screen(name: str) -> str | None:
 
 
 def history(name: str, lines: int = 2000) -> str | None:
-    """The agent's terminal with its recent scrollback, wrapped lines joined."""
+    """The agent's terminal with its recent scrollback, wrapped lines joined.
+    Claude Code draws on the alternate screen, so in practice there is no
+    scrollback and this is only what is on screen now."""
     r = tmux("capture-pane", "-p", "-J", "-S", f"-{lines}", "-t", f"={name}:")
     return r.stdout if r.returncode == 0 else None
 
@@ -726,6 +728,40 @@ def rc_lost_record(real: Path, session: str, since_ms: int) -> bool:
         if d.get("subtype") == "bridge_status" or c.startswith(RC_ACTIVE):
             return False
         if c.startswith(RC_LOST):
+            try:
+                ts = datetime.datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).timestamp()
+            except (KeyError, ValueError):
+                return False
+            return ts * 1000 > since_ms
+    return False
+
+
+def rc_active_record(real: Path, session: str, since_ms: float) -> bool:
+    """Whether the session's own record says its Remote Control is up: the
+    last Remote Control entry in its transcript is an "active" one, written
+    after since_ms. The screen can't be trusted for this: Claude Code draws
+    on the alternate screen, so tmux keeps no scrollback, and a busy agent
+    scrolls the "active" line off within seconds."""
+    path = project_dir(real) / f"{session}.jsonl"
+    try:
+        with path.open("rb") as f:
+            f.seek(max(0, path.stat().st_size - 2_000_000))
+            tail = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return False
+    for line in reversed(tail):
+        if '"system"' not in line or ("Remote Control" not in line and "remote-control" not in line):
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if d.get("type") != "system":
+            continue
+        c = str(d.get("content", ""))
+        if c.startswith(RC_LOST):
+            return False
+        if d.get("subtype") == "bridge_status" or c.startswith(RC_ACTIVE):
             try:
                 ts = datetime.datetime.fromisoformat(d["timestamp"].replace("Z", "+00:00")).timestamp()
             except (KeyError, ValueError):
@@ -1895,6 +1931,12 @@ def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
     st = {a.sid: {"tries": 0, "moves": 0, "restarted": False, "done": None, "before": None,
                   "copied": None} for a in agents}
     end = clock() + wait
+    since_ms = time.time() * 1000 - 60_000  # a minute's slack: the switch came just before
+
+    def rc_up(a) -> bool:
+        return (RC_ACTIVE in (history(a.sid) or "")
+                or rc_active_record(a.real, a.sid, since_ms))
+
     while clock() < end and any(v["done"] is None for v in st.values()):
         for i, a in enumerate(agents):
             v = st[a.sid]
@@ -1964,16 +2006,17 @@ def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
                 v["restarted"] = True
                 stop(a.sid)
                 continue
-            if RC_ACTIVE in (history(a.sid) or ""):
+            if rc_up(a):
                 _keys(a.sid, WAKE, literal=True)
                 _keys(a.sid, "Enter")
                 v["done"] = "back at work, woken"
+                log(f"{a.name}: back at work, woken")
         if any(v["done"] is None for v in st.values()):
             sleep(poll)
     lines, ok = [], True
     for a in agents:
         v, p = st[a.sid], pane(a.sid)
-        rc = "yes" if p and not p.dead and RC_ACTIVE in (history(a.sid) or "") else "no"
+        rc = "yes" if p and not p.dead and rc_up(a) else "no"
         what = v["done"]
         if what is None or what.startswith("stopped"):
             ok = False
