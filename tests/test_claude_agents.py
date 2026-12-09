@@ -1339,6 +1339,27 @@ def test_settle_answers_the_dialog_restarts_once_and_wakes(home: Path, monkeypat
     assert lines == [f"Builder ({a.sid}): remote control yes; back at work, woken"]
 
 
+def test_settle_reads_remote_control_from_the_record_when_the_screen_lost_it(
+        home: Path, monkeypatch) -> None:
+    # Claude Code draws on the alternate screen, so tmux keeps no scrollback:
+    # a busy agent's "/remote-control is active" line is gone in seconds, but
+    # its transcript still says so.
+    cfg = _cfg(home)
+    a, b = ca.create(cfg, "Builder"), ca.create(cfg, "Other")
+    busy = "⏺ Running 1 shell command…\n\n* Thinking… (1m 30s)\n"
+    panes = _Panes(monkeypatch, {a.sid: [busy], b.sid: [busy]})
+    for x in (a, b):
+        ca.project_dir(x.real).mkdir(parents=True, exist_ok=True)
+    _record(a, _rc("/remote-control is active · Continue here", time.time(),
+                   subtype="bridge_status"))
+    _record(b, _rc("/remote-control is active · Continue here", time.time() - 3600,
+                   subtype="bridge_status"))  # the previous process's: doesn't count
+    lines, ok = ca.settle([a, b], wait=10, poll=1, clock=panes.clock, sleep=panes.sleep)
+    assert not ok
+    assert lines[0] == f"Builder ({a.sid}): remote control yes; back at work, woken"
+    assert lines[1].startswith(f"Other ({b.sid}): remote control no; stuck at")
+
+
 def test_settle_stops_one_without_dont_ask_again(home: Path, monkeypatch) -> None:
     cfg = _cfg(home)
     a = ca.create(cfg, "Builder")
