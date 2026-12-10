@@ -145,7 +145,7 @@ def test_new_can_make_a_git_worktree(home: Path) -> None:
 
 
 def test_new_starts_from_the_remotes_main_not_a_stale_checkout(home: Path, tmp_path: Path) -> None:
-    """A checkout's HEAD is whatever a person last had there: DemoDev once
+    """A checkout's HEAD is whatever a person last had there: one agent once
     started from a main four days old. `new --repo` fetches and branches
     from origin's default branch instead."""
     upstream = _git_repo(tmp_path / "upstream")
