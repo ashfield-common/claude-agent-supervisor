@@ -1134,7 +1134,7 @@ def test_a_switch_approves_its_own_move_and_records_it(auth_home: Path, capsys) 
     moves = ca.read_json(ca._live_files()[0])[ca.MOVES_KEY]
     assert moves == {"login:uuid-a:org-a>login:uuid-b:org-b": True}
     assert ca.read_json(a.json_path)["account"] == "uuid-b"
-    assert "reviewer: moved from account first to second" in capsys.readouterr().out
+    assert "reviewer: now on second (was first)" in capsys.readouterr().out
 
 
 def test_an_agent_last_run_under_an_unsaved_account_isnt_moved(auth_home: Path, capsys) -> None:
@@ -1169,8 +1169,26 @@ def test_the_supervisor_holds_an_agent_whose_account_moved(auth_home: Path, monk
 
 def test_alerts_never_carry_an_email_shaped_name(auth_home: Path) -> None:
     _saved(auth_home, "me@example.com", "uuid-m")
-    assert ca.account_name("uuid-m") == "a saved account"
-    assert ca.account_name("uuid-x") == "an unsaved account"
+    assert ca.account_name("uuid-m", for_alert=True) == "a saved account"
+    assert ca.account_name("uuid-x", for_alert=True) == "an unsaved account"
+    # On screen and in the supervisor's own log, the name is what's needed.
+    assert ca.account_name("uuid-m") == "me@example.com"
+
+
+def test_a_held_agent_is_named_in_the_log_but_not_in_the_alert(auth_home: Path, monkeypatch,
+                                                                capsys) -> None:
+    cfg = _cfg(auth_home, alert_cmd="true", host="host1")
+    _saved(auth_home, "b@example.com", "uuid-b")
+    _saved(auth_home, "a@example.com", "uuid-a")
+    a = _agent(auth_home, "reviewer")
+    alerts = _Alerts()
+    monkeypatch.setattr(ca, "send_alert", alerts)
+    sup = ca.Supervisor(cfg)
+    assert sup._account_ok(a, "uuid-a")
+    assert not sup._account_ok(a, "uuid-b")
+    assert "last ran under a@example.com, the live account is b@example.com" in (
+        capsys.readouterr().out)
+    assert "@" not in alerts.sent[0][1]
 
 
 def test_the_dialog_outside_a_switch_stops_the_agent(auth_home: Path, monkeypatch) -> None:
@@ -2080,3 +2098,109 @@ def test_an_unnumbered_permission_dialog_counts_as_waiting() -> None:
             "  Enter to confirm · Esc to exit\n")
     assert "rm -rf build" in ca.waiting_prompt(text)
     assert ca.waiting_prompt("⏺ done\n\n> \n  ? for shortcuts\n") is None
+
+
+# Claude Code 2.1.34x: the same dialog, its footer now in lower case, under
+# a rule of ▔, after the conversation (what an `auth` switch met for real).
+REAL_DIALOG = ("  ⎿  You've hit your limit\n" * 3 + "▔" * 50 + "\n"
+               "  This session belongs to another account\n\n"
+               "  Started as    a@example.com (Example)\n"
+               "  Logged in as  b@example.com (Example)\n\n"
+               "  ❯ Exit Claude Code\n"
+               "    Change login\n"
+               "    Copy to b@example.com (Example) and continue\n"
+               "    Continue, and don't ask again for a@example.com (Example) → "
+               "b@example.com (Example)\n\n\n"
+               "  enter to confirm · esc to exit\n")
+REAL_CONFIRM = ("  Continuing this conversation in a new account shares its history, including "
+                "the files that Claude read, with that account. Its organization ...\n"
+                "  started as a@example.com (Example) while you're logged in as b@example.com "
+                "(Example).\n"
+                "    Continue\n"
+                "  ❯ Go Back\n"
+                "  enter to confirm · esc to cancel\n")
+PROMPT_BOX = ("─" * 50 + "\n❯ \n" + "─" * 50 + "\n"
+              "  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt\n")
+
+
+def test_the_lower_case_footer_dialog_is_seen() -> None:
+    block = ca.account_dialog(REAL_DIALOG)
+    assert block is not None and block[0] == "This session belongs to another account"
+    assert block[ca._choice(block, ca.DONT_ASK)].startswith("Continue, and don't ask again")
+    confirm = ca.confirm_dialog(REAL_CONFIRM)
+    assert confirm is not None and confirm[ca._choice(confirm, ca.CONTINUE)] == "Continue"
+
+
+@pytest.mark.parametrize("cut", ["  enter to confirm · esc to exit\n", "▔" * 50 + "\n"])
+def test_the_account_dialog_needs_neither_footer_nor_rule(cut: str) -> None:
+    text = REAL_DIALOG.replace(cut, "")
+    block = ca.account_dialog(text)
+    assert block is not None and block[0] == "This session belongs to another account"
+    assert block[ca._choice(block, ca.DONT_ASK)].startswith("Continue, and don't ask again")
+
+
+def test_a_quoted_real_dialog_above_the_prompt_is_no_dialog() -> None:
+    for text in (REAL_DIALOG + PROMPT_BOX,
+                 REAL_DIALOG.replace("  enter to confirm · esc to exit\n", "") + PROMPT_BOX):
+        assert ca.account_dialog(text) is None and ca.confirm_dialog(text) is None
+    # Without a footer we know, the stuck-agent alert doesn't count it either.
+    assert ca.waiting_prompt(REAL_DIALOG.replace("  enter to confirm · esc to exit\n", "")) is None
+
+
+def test_settle_clears_the_real_dialog_and_its_confirmation(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    at_dont_ask = _cursor_on(REAL_DIALOG, "Continue, and")
+    at_continue = REAL_CONFIRM.replace("    Continue\n  ❯ Go Back\n",
+                                       "  ❯ Continue\n    Go Back\n")
+    panes = _Panes(monkeypatch, {a.sid: [REAL_DIALOG, at_dont_ask, REAL_CONFIRM, at_continue,
+                                         PROMPT_BOX, BACK]})
+    lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert ok, lines
+    assert [k for _, k in panes.keys][:4] == [("Down", "Down", "Down"), ("Enter",),
+                                              ("Up",), ("Enter",)]
+    assert panes.stopped == [a.sid]
+    assert lines == [f"Builder ({a.sid}): remote control yes; back at work, woken"]
+
+
+def test_settle_prints_each_agent_as_it_comes_back(home: Path, monkeypatch, capsys) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    panes = _Panes(monkeypatch, {a.sid: [BACK]})
+    ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert "claude-agents: Builder: back at work, woken" in capsys.readouterr().out
+
+
+def test_settle_names_an_expired_login_and_leaves_the_agent_to_resume(home: Path,
+                                                                      monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    expired = "⏺ working\n∷ Login expired · Please run /login\n" + PROMPT_BOX
+    panes = _Panes(monkeypatch, {a.sid: [expired]})
+    lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert not ok
+    assert "the login has expired" in lines[0] and "auth NAME force" in lines[0]
+    assert panes.stopped == [] and not ca.read_json(a.json_path).get("stopped")
+    # Seen only briefly (a resumed conversation repaints old lines): not concluded.
+    brief = _Panes(monkeypatch, {a.sid: [expired] * 3 + [BACK]})
+    lines, ok = ca.settle([a], clock=brief.clock, sleep=brief.sleep)
+    assert ok, lines
+
+
+def test_settle_keeps_the_screen_of_an_agent_it_couldnt_clear(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    odd = "⏺ something new\n  ◆ a screen nobody has seen before\n"
+    panes = _Panes(monkeypatch, {a.sid: [odd]})
+    lines, ok = ca.settle([a], wait=10, clock=panes.clock, sleep=panes.sleep)
+    assert not ok
+    path = Path(lines[0].split("its screen is saved in ")[1].rstrip(")"))
+    assert path.read_text() == odd and path.stat().st_mode & 0o777 == 0o600
+
+
+def test_attaching_never_resizes_an_agent(home: Path) -> None:
+    ca.write_tmux_conf()
+    conf = (ca.state_dir() / "tmux.conf").read_text()
+    assert "set -g window-size manual\n" in conf
+    assert f"set -g default-size {ca.COLS}x{ca.ROWS}\n" in conf
+    assert "set -g history-limit 50000\n" in conf

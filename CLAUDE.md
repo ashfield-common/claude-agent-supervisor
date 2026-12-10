@@ -47,3 +47,8 @@ Facts it depends on (Claude Code 2.1.281; re-check on upgrades):
   another account", which every `auth` switch meets. An unnumbered choice
   can only be reached with the arrow keys, so `settle` moves the cursor
   and presses Enter only once it sees the cursor on the choice.
+  2.1.34x writes the footer in lower case (`enter to confirm · esc to
+  exit`) and can draw the rule as `▔`: the account and confirmation dialogs
+  are found by their title and cursor, with or without a footer or rule.
+- Agents' windows are a fixed 300x100 (`window-size manual`), so attaching
+  a terminal never reflows the screen the checks read.
