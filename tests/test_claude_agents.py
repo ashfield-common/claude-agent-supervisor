@@ -144,6 +144,34 @@ def test_new_can_make_a_git_worktree(home: Path) -> None:
                           capture_output=True, text=True).stdout.strip() == "sre"
 
 
+def test_new_starts_from_the_remotes_main_not_a_stale_checkout(home: Path, tmp_path: Path) -> None:
+    """A checkout's HEAD is whatever a person last had there: one agent once
+    started from a main four days old. `new --repo` fetches and branches
+    from origin's default branch instead."""
+    upstream = _git_repo(tmp_path / "upstream")
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", str(upstream), str(clone)], check=True)
+    (upstream / "later.txt").write_text("x")
+    subprocess.run(["git", "-C", str(upstream), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(upstream), "commit", "-qm", "later"], check=True)
+    ca.cmd_new(_cfg(home), argparse.Namespace(name="sre", dir=None, repo=str(clone),
+                                              prompt_file=None, model=None))
+    a = ca.resolve(_cfg(home), "sre")
+    assert (a.worktree / "later.txt").exists()
+    upstream_head = subprocess.run(["git", "-C", str(upstream), "rev-parse", "HEAD"],
+                                   capture_output=True, text=True).stdout
+    assert subprocess.run(["git", "-C", str(a.worktree), "rev-parse", "HEAD"],
+                          capture_output=True, text=True).stdout == upstream_head
+
+
+def test_new_without_a_remote_uses_head(home: Path) -> None:
+    repo = _git_repo(home / "repo")
+    assert ca.remote_base(str(repo)) is None
+    a = ca.create(_cfg(home), "sre", repo=str(repo), base=ca.remote_base(str(repo)))
+    assert subprocess.run(["git", "-C", str(a.worktree), "branch", "--show-current"],
+                          capture_output=True, text=True).stdout.strip() == "sre"
+
+
 # --- what runs ---------------------------------------------------------------------
 
 
@@ -194,6 +222,134 @@ def test_the_json_follows_the_sessions_name(home: Path, monkeypatch) -> None:
     live = {"sessionId": str(uuid.uuid4()), "name": "impostor"}
     sup._follow(ca.resolve(_cfg(home), a.sid), ca.Pane(False, 1234, ""))
     assert ca.resolve(_cfg(home), a.sid).name == "claude-dev2"
+
+
+def test_remote_control_lost_reads_the_last_word() -> None:
+    assert not ca.remote_control_lost(None)
+    assert not ca.remote_control_lost("all well")
+    lost = "● Remote Control disconnected — signed-in claude.ai account changed\n"
+    back = "  /remote-control is active · Continue here\n"
+    assert ca.remote_control_lost("x\n" + lost)
+    assert not ca.remote_control_lost(lost + back)
+    assert ca.remote_control_lost(back + lost)
+
+
+def _record(a, *entries) -> None:
+    """Append transcript records to the agent's conversation."""
+    f = ca.project_dir(a.real) / f"{a.sid}.jsonl"
+    with f.open("a") as out:
+        for e in entries:
+            out.write(json.dumps(e) + "\n")
+
+
+def _iso(t: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(t))
+
+
+def _rc(content: str, t: float, **kw) -> dict:
+    return {"type": "system", "content": content, "timestamp": _iso(t), **kw}
+
+
+def test_rc_lost_record_trusts_only_this_processs_record(home: Path) -> None:
+    a = _agent(home, "reviewer")
+    started = time.time() - 100
+    since_ms = int(started * 1000)
+    assert not ca.rc_lost_record(a.real, a.sid, since_ms)
+    _record(a, _rc("Remote Control disconnected — run /remote-control", started - 50))
+    assert not ca.rc_lost_record(a.real, a.sid, since_ms)  # the previous process's
+    _record(a, _rc("Remote Control disconnected — run /remote-control", started + 10))
+    assert ca.rc_lost_record(a.real, a.sid, since_ms)
+    _record(a, _rc("/remote-control is active · Continue here", started + 20))
+    assert not ca.rc_lost_record(a.real, a.sid, since_ms)
+    _record(a, _rc("Remote Control disconnected", started + 30),
+            _rc("Remote Control connected", started + 40, subtype="bridge_status"))
+    assert not ca.rc_lost_record(a.real, a.sid, since_ms)
+
+
+def test_a_disconnected_idle_session_gets_remote_control_typed(home: Path, monkeypatch,
+                                                              no_tmux) -> None:
+    a = _agent(home, "reviewer")
+    started = time.time() - 100
+    live = {"sessionId": a.sid, "name": "reviewer", "status": "busy",
+            "startedAt": int(started * 1000)}
+    monkeypatch.setattr(ca, "live_session", lambda pid: live)
+    monkeypatch.setattr(ca, "screen", lambda name: "")
+    clock = [1000.0]
+    monkeypatch.setattr(ca.time, "monotonic", lambda: clock[0])
+    _record(a, _rc("Remote Control disconnected — run /remote-control", started + 10))
+    sup = ca.Supervisor(_cfg(home))
+    typed = ("send-keys", "-t", f"={a.sid}:", "-l", "/remote-control")
+    sup._follow(a, ca.Pane(False, 1, ""))
+    assert typed not in no_tmux  # busy: it would queue behind the turn
+    live["status"] = "idle"
+    sup._follow(a, ca.Pane(False, 1, ""))
+    assert typed not in no_tmux  # down on one check only
+    clock[0] += ca.RC_CONFIRM_S
+    sup._follow(a, ca.Pane(False, 1, ""))
+    assert no_tmux.count(typed) == 1
+    clock[0] += ca.RC_CONFIRM_S
+    sup._follow(a, ca.Pane(False, 1, ""))
+    assert no_tmux.count(typed) == 1  # not again within RC_RETRY_S
+    clock[0] += ca.RC_RETRY_S
+    _record(a, _rc("/remote-control is active", started + 20))
+    sup._follow(a, ca.Pane(False, 1, ""))
+    clock[0] += ca.RC_CONFIRM_S
+    sup._follow(a, ca.Pane(False, 1, ""))
+    assert no_tmux.count(typed) == 1  # reconnected: nothing to do
+
+
+def test_remote_control_is_never_typed_into_a_dialog(home: Path, monkeypatch, no_tmux) -> None:
+    a = _agent(home, "reviewer")
+    started = time.time() - 100
+    live = {"sessionId": a.sid, "name": "reviewer", "status": "idle",
+            "startedAt": int(started * 1000)}
+    monkeypatch.setattr(ca, "live_session", lambda pid: live)
+    monkeypatch.setattr(ca, "waiting_prompt", lambda text: "Do you want to proceed?")
+    monkeypatch.setattr(ca, "screen", lambda name: "")
+    clock = [1000.0]
+    monkeypatch.setattr(ca.time, "monotonic", lambda: clock[0])
+    _record(a, _rc("Remote Control disconnected", started + 10))
+    sup = ca.Supervisor(_cfg(home))
+    for _ in range(3):
+        sup._follow(a, ca.Pane(False, 1, ""))
+        clock[0] += ca.RC_CONFIRM_S
+    assert not any(c[:1] == ("send-keys",) for c in no_tmux)
+
+
+def test_unanswered_since_reads_the_queue_at_the_end(home: Path) -> None:
+    a = _agent(home, "reviewer")
+    now = time.time()
+    assert ca.unanswered_since(a.real, a.sid) is None
+    q = {"type": "queue-operation", "operation": "enqueue"}
+    _record(a, {**q, "timestamp": _iso(now - 2000)}, {"type": "user"},
+            {**q, "timestamp": _iso(now - 1000)}, {**q, "timestamp": _iso(now - 500)})
+    assert abs(ca.unanswered_since(a.real, a.sid) - (now - 1000)) < 2
+    _record(a, {"type": "queue-operation", "operation": "dequeue"})
+    assert ca.unanswered_since(a.real, a.sid) is None
+
+
+def test_one_alert_when_an_idle_agent_stops_reading(home: Path, monkeypatch) -> None:
+    sup, agent, alerts = _watcher(home, monkeypatch)
+    since = [None]
+    monkeypatch.setattr(ca, "unanswered_since", lambda real, sid: since[0])
+    sup._unanswered(agent, True)
+    since[0] = time.time() - ca.NOT_ANSWERING_S - 60
+    sup._unanswered(agent, False)  # busy: it reads its queue after the turn
+    sup._unanswered(agent, True)
+    sup._unanswered(agent, True)
+    since[0] = None
+    sup._unanswered(agent, True)
+    assert [e for e, *_ in alerts.sent] == ["not-answering", "answering"]
+
+
+def test_a_start_forgets_the_previous_processs_screen(home: Path, monkeypatch,
+                                                       no_tmux) -> None:
+    a = _agent(home, "reviewer")
+    monkeypatch.setattr(ca, "tmux", lambda *args: no_tmux.append(args)
+                        or subprocess.CompletedProcess(args, 0, "", ""))
+    monkeypatch.setattr(ca, "pane", lambda name: ca.Pane(True, 1, ""))
+    ca.start(a, _cfg(home))
+    assert ("clear-history", "-t", f"={a.sid}:") in no_tmux
 
 
 def test_rename_while_stopped_waits_for_the_next_start(home: Path) -> None:
@@ -726,7 +882,7 @@ def test_a_new_agent_can_be_given_an_opening_prompt(home: Path, monkeypatch, tmp
     prompt = tmp_path / "PROMPT.md"
     prompt.write_text("# Hello\nYour name is Builder.\n")
     ca.cmd_new(_cfg(home), argparse.Namespace(name="Builder", dir=None, repo=None,
-                                              prompt_file=str(prompt)))
+                                              prompt_file=str(prompt), model=None))
     a = ca.resolve(_cfg(home), "Builder")
     args = ca.claude_args(a, _cfg(home))
     assert args[-1] == "# Hello\nYour name is Builder." and "--session-id" in args
@@ -737,3 +893,1190 @@ def test_a_new_agent_can_be_given_an_opening_prompt(home: Path, monkeypatch, tmp
     a = ca.resolve(_cfg(home), "Builder")
     assert "first_prompt" not in a.meta
     assert ca.claude_args(a, _cfg(home))[-2:] == ["--resume", a.sid]
+
+
+def test_an_agent_can_have_its_own_model(home: Path) -> None:
+    """Per agent, after the host's AGENTS_CLAUDE_ARGS, so it wins; and on
+    every start, resumed or new."""
+    ca.cmd_new(_cfg(home), argparse.Namespace(name="Researcher", dir=None, repo=None,
+                                              prompt_file=None, model="claude-opus-5-5"))
+    a = ca.resolve(_cfg(home), "Researcher")
+    assert a.meta["model"] == "claude-opus-5-5"
+    args = ca.claude_args(a, _cfg(home, extra_args=["--model", "sonnet"]))
+    assert args[-2:] == ["--model", "claude-opus-5-5"]
+    _conversation(a.real, a.sid)
+    assert ca.claude_args(a, _cfg(home))[-2:] == ["--model", "claude-opus-5-5"]
+    ca.cmd_new(_cfg(home), argparse.Namespace(name="Plain", dir=None, repo=None,
+                                              prompt_file=None, model=None))
+    assert "--model" not in ca.claude_args(ca.resolve(_cfg(home), "Plain"), _cfg(home))
+
+
+def test_an_agent_can_have_its_own_environment(home: Path) -> None:
+    """"env" in its JSON over the host's: another agent keeps the host's,
+    and nothing in it can reach the supervisor's own AGENTS_* settings."""
+    cfg = _cfg(home)
+    cfg.session_env = {"XMPP_AUTO_JOIN": "everyone@conference.example", "X": "1"}
+    other = _agent(home, "builder")
+    a = _agent(home, "loner")
+    a.update(env={"XMPP_AUTO_JOIN": "loner@conference.example", "Y": "2",
+                  "AGENTS_ROOT": "/elsewhere", "BAD": 3})
+    a = ca.resolve(cfg, "loner")
+    assert ca.agent_env(a, cfg) == {"XMPP_AUTO_JOIN": "loner@conference.example",
+                                    "X": "1", "Y": "2"}
+    assert ca.agent_env(other, cfg) == cfg.session_env
+    a.update(env={"XMPP_AUTO_JOIN": ""})
+    assert ca.agent_env(ca.resolve(cfg, "loner"), cfg)["XMPP_AUTO_JOIN"] == ""
+    a.update(env="not a mapping")
+    assert ca.agent_env(ca.resolve(cfg, "loner"), cfg) == cfg.session_env
+
+
+# --- the memory cap -----------------------------------------------------------------
+
+
+def test_config_reads_the_memory_cap(tmp_path: Path) -> None:
+    conf = tmp_path / "config.env"
+    conf.write_text("AGENTS_MEMORY_MAX=12G\n")
+    cfg = ca.load_config(conf)
+    assert cfg.memory_max == "12G" and "AGENTS_MEMORY_MAX" not in cfg.session_env
+    assert ca.load_config(tmp_path / "absent.env").memory_max == ""
+
+
+def test_an_agent_runs_in_a_capped_scope_only_when_the_probe_passed(home: Path) -> None:
+    a = _agent(home, "builder")
+    assert ca.memory_args(a, _cfg(home)) == []
+    assert ca.memory_args(a, _cfg(home, memory_max="12G")) == []  # not probed
+    prefix = ca.memory_args(a, _cfg(home, memory_max="12G", memory_capped=True))
+    assert prefix[:3] == ["systemd-run", "--user", "--scope"]
+    assert "MemoryMax=12G" in prefix and "MemorySwapMax=0" in prefix
+    # Only the process that ran out dies, not the agent's whole scope.
+    assert prefix[prefix.index("OOMPolicy=continue") - 1] == "-p"
+    assert prefix[-1] == "--"
+
+
+def test_start_runs_claude_inside_the_scope(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    a = _agent(home, "builder")
+    calls = []
+    monkeypatch.setattr(ca, "tmux", lambda *args: calls.append(args)
+                        or subprocess.CompletedProcess(args, 0, "", ""))
+    monkeypatch.setattr(ca, "pane", lambda name: None)
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    ca.start(a, _cfg(home, memory_max="8G", memory_capped=True))
+    (args,) = [c for c in calls if c[0] == "new-session"]
+    command = list(args[args.index("--") + 1:])
+    assert command[0] == "claude" and "MemoryMax=8G" in args
+    assert args.index("systemd-run") < args.index("--")
+    assert f"XDG_RUNTIME_DIR=/run/user/{os.getuid()}" in args
+
+
+def test_a_failed_probe_runs_agents_uncapped(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    def no_bus(*a, **kw):
+        return subprocess.CompletedProcess(a, 1, "", "Failed to connect to bus")
+    monkeypatch.setattr(ca.subprocess, "run", no_bus)
+    assert ca.probe_memory_cap(ca.Config(root=Path("/x"), memory_max="12G")) is False
+    assert "not applied: systemd-run says Failed to connect to bus" in capsys.readouterr().out
+    assert ca.probe_memory_cap(ca.Config(root=Path("/x"))) is False
+
+
+def test_a_passing_probe_says_so(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    seen = []
+    monkeypatch.setattr(ca.subprocess, "run", lambda args, **kw: seen.append((args, kw))
+                        or subprocess.CompletedProcess(args, 0, "", ""))
+    assert ca.probe_memory_cap(ca.Config(root=Path("/x"), memory_max="12G")) is True
+    assert "MemoryMax=12G" in seen[0][0] and "XDG_RUNTIME_DIR" in seen[0][1]["env"]
+    assert "own scope: AGENTS_MEMORY_MAX=12G" in capsys.readouterr().out
+
+
+def test_a_cpu_weight_alone_makes_a_weighted_scope(home: Path) -> None:
+    a = _agent(home, "builder")
+    prefix = ca.memory_args(a, _cfg(home, cpu_weight="25", memory_capped=True))
+    assert prefix[:3] == ["systemd-run", "--user", "--scope"]
+    assert prefix[prefix.index("CPUWeight=25") - 1] == "-p"
+    assert not any(p.startswith("Memory") for p in prefix)
+    both = ca.memory_args(a, _cfg(home, memory_max="12G", cpu_weight="25",
+                                  memory_capped=True))
+    assert "MemoryMax=12G" in both and "CPUWeight=25" in both
+
+
+def test_the_cpu_weight_is_read_and_probed(home: Path, monkeypatch: pytest.MonkeyPatch,
+                                           capsys) -> None:
+    path = home / "config.env"
+    path.write_text("AGENTS_CPU_WEIGHT=25\nCARGO_BUILD_JOBS=4\n")
+    cfg = ca.load_config(path)
+    assert cfg.cpu_weight == "25" and cfg.session_env == {"CARGO_BUILD_JOBS": "4"}
+    seen = []
+    monkeypatch.setattr(ca.subprocess, "run", lambda args, **kw: seen.append(args)
+                        or subprocess.CompletedProcess(args, 0, "", ""))
+    assert ca.probe_memory_cap(cfg) is True
+    assert "CPUWeight=25" in seen[0]
+    assert "AGENTS_CPU_WEIGHT=25" in capsys.readouterr().out
+
+
+# --- auth ------------------------------------------------------------------------
+
+
+def _login(home: Path, uid: str, token: str) -> None:
+    """Write a live login into the two files Claude Code keeps it in."""
+    conf_p, cred_p = ca._live_files()
+    conf, cred = ca.read_json(conf_p), ca.read_json(cred_p)
+    conf["oauthAccount"] = {"accountUuid": uid, "emailAddress": f"{uid}@example.com"}
+    conf.setdefault("other", "kept")
+    cred["claudeAiOauth"] = {"accountUuid": uid, "refreshToken": token}
+    cred_p.parent.mkdir(parents=True, exist_ok=True)
+    conf_p.write_text(json.dumps(conf))
+    cred_p.write_text(json.dumps(cred))
+
+
+@pytest.fixture
+def auth_home(home: Path, monkeypatch) -> Path:
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(ca, "stop", lambda *sids, wait=20.0: None)
+    monkeypatch.setattr(ca, "other_claudes", lambda cfg: [])
+    # No tmux here: the check after a switch has its own tests.
+    monkeypatch.setattr(ca, "settle", lambda agents, **kw: ([], True))
+    return home
+
+
+@pytest.mark.parametrize("bad", ["../x", ".x", "-x", "a/b", "a b", "", "x" * 65, "x\n"])
+def test_auth_rejects_bad_names(auth_home: Path, bad: str) -> None:
+    with pytest.raises(SystemExit, match="account names"):
+        ca.cmd_auth(_cfg(auth_home), _args(name=bad))
+
+
+def test_auth_takes_a_login_email_in_any_case(auth_home: Path, capsys) -> None:
+    cfg = _cfg(auth_home)
+    _login(auth_home, "uuid-a", "tok-a")
+    assert ca.save_live() == "uuid-a@example.com"
+    _login(auth_home, "uuid-b", "tok-b")
+    assert ca.save_live("someone@example.com") == "someone@example.com"
+    ca.cmd_auth(cfg, _args(name="Someone@Example.COM"))
+    assert "someone@example.com is already in use" in capsys.readouterr().out
+    ca.cmd_auth(cfg, _args(name="UUID-A@example.com"))
+    assert "switched to uuid-a@example.com" in capsys.readouterr().out
+    assert ca.live_account()["claudeAiOauth"]["refreshToken"] == "tok-a"
+
+
+def test_auth_switches_between_saved_accounts(auth_home: Path, capsys) -> None:
+    cfg = _cfg(auth_home)
+    a = _agent(auth_home, "reviewer")
+    _login(auth_home, "uuid-a", "tok-a")
+    assert ca.save_live("first") == "first"
+    _login(auth_home, "uuid-b", "tok-b")
+    assert ca.save_live("second") == "second"
+    _login(auth_home, "uuid-a", "tok-a2")  # Claude rotated a's refresh token
+    ca.cmd_auth(cfg, _args(name="second"))
+    assert "switched to second" in capsys.readouterr().out
+    assert ca.live_account()["claudeAiOauth"]["refreshToken"] == "tok-b"
+    assert ca.read_json(ca.account_file("first"))["claudeAiOauth"]["refreshToken"] == "tok-a2"
+    assert ca.read_json(ca._live_files()[0])["other"] == "kept"
+    assert oct(ca.account_file("first").stat().st_mode & 0o777) == "0o600"
+    assert not next(x for x in ca.list_agents(cfg.root) if x.sid == a.sid).meta.get("stopped")  # resumed
+    ca.cmd_auth(cfg, _args(name=None))
+    out = capsys.readouterr().out
+    assert "in use: second" in out and "saved: first, second" in out
+
+
+def test_auth_logs_in_a_new_account_and_saves_it(auth_home: Path, monkeypatch, capsys) -> None:
+    cfg = _cfg(auth_home, claude="claude")
+    _login(auth_home, "uuid-a", "tok-a")
+
+    def login(argv, **kw):
+        assert ca.live_account() is None  # logged out locally first
+        _login(auth_home, "uuid-c", "tok-c")
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(ca.subprocess, "run", login)
+    ca.cmd_auth(cfg, _args(name="third"))
+    out = capsys.readouterr().out
+    assert "saved the account in use as uuid-a@example.com" in out
+    assert "logged in and saved as third" in out
+    assert ca.read_json(ca.account_file("third"))["claudeAiOauth"]["refreshToken"] == "tok-c"
+
+
+def test_a_failed_login_puts_the_previous_account_back(auth_home: Path, monkeypatch) -> None:
+    cfg = _cfg(auth_home, claude="claude")
+    _login(auth_home, "uuid-a", "tok-a")
+    monkeypatch.setattr(ca.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 1))
+    with pytest.raises(SystemExit, match="login` failed"):
+        ca.cmd_auth(cfg, _args(name="third"))
+    assert ca.live_account()["claudeAiOauth"]["refreshToken"] == "tok-a"
+    assert not ca.account_file("third").exists()
+
+
+def test_auth_refuses_while_another_claude_runs(auth_home: Path, monkeypatch) -> None:
+    cfg = _cfg(auth_home)
+    _login(auth_home, "uuid-a", "tok-a")
+    monkeypatch.setattr(ca, "other_claudes", lambda cfg: [4242])
+    with pytest.raises(SystemExit, match="4242"):
+        ca.cmd_auth(cfg, _args(name="second"))
+    assert ca.live_account()["claudeAiOauth"]["refreshToken"] == "tok-a"
+
+
+# --- account switches: the supervisor's record, approved moves, the check (#7) -------
+
+
+def _saved(home: Path, name: str, uid: str, org: str = "org-1") -> dict:
+    _login(home, uid, f"tok-{name}")
+    conf_p = ca._live_files()[0]
+    conf = ca.read_json(conf_p)
+    conf["oauthAccount"]["organizationUuid"] = org
+    conf_p.write_text(json.dumps(conf))
+    assert ca.save_live(name) == name
+    return ca.saved_accounts()[name]
+
+
+def test_a_switch_approves_its_own_move_and_records_it(auth_home: Path, capsys) -> None:
+    cfg = _cfg(auth_home)
+    _saved(auth_home, "second", "uuid-b", "org-b")
+    _saved(auth_home, "first", "uuid-a", "org-a")
+    a = _agent(auth_home, "reviewer")
+    a.update(account="uuid-a")
+    ca.cmd_auth(cfg, _args(name="second"))
+    moves = ca.read_json(ca._live_files()[0])[ca.MOVES_KEY]
+    assert moves == {"login:uuid-a:org-a>login:uuid-b:org-b": True}
+    assert ca.read_json(a.json_path)["account"] == "uuid-b"
+    assert "reviewer: moved from account first to second" in capsys.readouterr().out
+
+
+def test_an_agent_last_run_under_an_unsaved_account_isnt_moved(auth_home: Path, capsys) -> None:
+    cfg = _cfg(auth_home)
+    _saved(auth_home, "second", "uuid-b")
+    _saved(auth_home, "first", "uuid-a")
+    a = _agent(auth_home, "reviewer")
+    a.update(account="uuid-gone")
+    ca.cmd_auth(cfg, _args(name="second"))
+    assert ca.read_json(a.json_path)["account"] == "uuid-gone"
+    assert ca.MOVES_KEY not in ca.read_json(ca._live_files()[0])
+    assert "not moved" in capsys.readouterr().err
+
+
+def test_the_supervisor_holds_an_agent_whose_account_moved(auth_home: Path, monkeypatch) -> None:
+    cfg = _cfg(auth_home, alert_cmd="true", host="host1")
+    _saved(auth_home, "second", "uuid-b")
+    _saved(auth_home, "first", "uuid-a")          # live
+    a = _agent(auth_home, "reviewer")
+    alerts = _Alerts()
+    monkeypatch.setattr(ca, "send_alert", alerts)
+    sup = ca.Supervisor(cfg)
+    assert sup._account_ok(a, "uuid-a")            # first start records it
+    assert ca.read_json(a.json_path)["account"] == "uuid-a"
+    assert not sup._account_ok(a, "uuid-b")
+    assert not sup._account_ok(a, "uuid-b")
+    assert alerts.sent == [("account-moved", "reviewer on host1 last ran under first, and "
+                            "the live account is second; held until `claude-agents auth` "
+                            "moves it")]
+    assert sup._account_ok(a, "uuid-a")
+
+
+def test_alerts_never_carry_an_email_shaped_name(auth_home: Path) -> None:
+    _saved(auth_home, "me@example.com", "uuid-m")
+    assert ca.account_name("uuid-m") == "a saved account"
+    assert ca.account_name("uuid-x") == "an unsaved account"
+
+
+def test_the_dialog_outside_a_switch_stops_the_agent(auth_home: Path, monkeypatch) -> None:
+    cfg = _cfg(auth_home, alert_cmd="true", host="host1")
+    a = _agent(auth_home, "reviewer")
+    alerts = _Alerts()
+    monkeypatch.setattr(ca, "send_alert", alerts)
+    monkeypatch.setattr(ca, "screen", lambda sid: DIALOG)
+    sup = ca.Supervisor(cfg)
+    assert sup._account_dialog(a)
+    assert ca.read_json(a.json_path)["stopped"] is True
+    assert alerts.sent[0][0] == "account-dialog"
+    # Inside a switch it is auth's to answer.
+    a.update(stopped=None)
+    ca.mark_switching(True)
+    assert not sup._account_dialog(a)
+    ca.mark_switching(False)
+
+
+def test_delete_removes_the_saved_login_and_its_moves(auth_home: Path, capsys) -> None:
+    cfg = _cfg(auth_home)
+    b = _saved(auth_home, "second", "uuid-b", "org-b")
+    a = _saved(auth_home, "first", "uuid-a", "org-a")
+    ca.approve_move(b, a)
+    ca.approve_move(a, b)
+    ca.cmd_auth(cfg, _args(name="second", action="delete"))
+    assert "second" not in ca.saved_accounts()
+    assert ca.read_json(ca._live_files()[0])[ca.MOVES_KEY] == {}
+    assert "deleted second and 2 approved account move(s)" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="in use"):
+        ca.cmd_auth(cfg, _args(name="first", action="delete"))
+    with pytest.raises(SystemExit, match="no saved account"):
+        ca.cmd_auth(cfg, _args(name="nobody", action="delete"))
+
+
+def test_delete_leaves_claude_json_alone_while_claude_runs(auth_home: Path, monkeypatch) -> None:
+    cfg = _cfg(auth_home)
+    b = _saved(auth_home, "second", "uuid-b")
+    a = _saved(auth_home, "first", "uuid-a")
+    ca.approve_move(b, a)
+    monkeypatch.setattr(ca, "other_claudes", lambda cfg: [4242])
+    ca.cmd_auth(cfg, _args(name="second", action="delete"))
+    assert "second" not in ca.saved_accounts()
+    assert len(ca.read_json(ca._live_files()[0])[ca.MOVES_KEY]) == 1
+
+
+def test_force_logs_in_afresh_as_a_saved_account(auth_home: Path, monkeypatch, capsys) -> None:
+    cfg = _cfg(auth_home)
+    _saved(auth_home, "second", "uuid-b")
+    _saved(auth_home, "first", "uuid-a")
+
+    def login(args, **kw):
+        _login(auth_home, "uuid-b", "tok-b-fresh")
+        return subprocess.CompletedProcess(args, 0)
+    monkeypatch.setattr(ca.subprocess, "run", login)
+    ca.cmd_auth(cfg, _args(name="second", action="force"))
+    assert ca.read_json(ca.account_file("second"))["claudeAiOauth"]["refreshToken"] == "tok-b-fresh"
+    assert ca.live_account()["claudeAiOauth"]["refreshToken"] == "tok-b-fresh"
+
+
+def test_force_on_the_account_in_use_takes_the_same_login(auth_home: Path, monkeypatch) -> None:
+    cfg = _cfg(auth_home)
+    _saved(auth_home, "first", "uuid-a")
+
+    def login(args, **kw):
+        _login(auth_home, "uuid-a", "tok-a-fresh")
+        return subprocess.CompletedProcess(args, 0)
+    monkeypatch.setattr(ca.subprocess, "run", login)
+    ca.cmd_auth(cfg, _args(name="first", action="force"))
+    assert ca.read_json(ca.account_file("first"))["claudeAiOauth"]["refreshToken"] == "tok-a-fresh"
+
+
+class _Panes:
+    """Fake panes for settle: each agent's screens in turn, then the last."""
+
+    def __init__(self, monkeypatch, screens: dict) -> None:
+        self.screens = {k: list(v) for k, v in screens.items()}
+        self.keys: list = []
+        self.stopped: list = []
+        monkeypatch.setattr(ca, "pane", lambda sid: ca.Pane(False, 1, ""))
+        monkeypatch.setattr(ca, "screen", self.screen)
+        monkeypatch.setattr(ca, "history", self.screen)
+        monkeypatch.setattr(ca, "_keys", lambda sid, *k, literal=False: self.keys.append((sid, k)))
+        monkeypatch.setattr(ca, "stop", lambda *sids, wait=20.0: self.stopped.extend(sids))
+        self.t = 0.0
+
+    def screen(self, sid, *a):
+        s = self.screens[sid]
+        return s.pop(0) if len(s) > 1 else s[0]
+
+    def clock(self):
+        return self.t
+
+    def sleep(self, n):
+        self.t += n
+
+
+DIALOG = """
+ This session belongs to another account
+ Started as old@example.com, logged in as new@example.com
+ ❯ 1. Exit Claude Code
+   2. Change login
+   3. Copy to new@example.com and continue
+   4. Continue, and don’t ask again for old → new
+ Esc to cancel
+"""
+CONFIRM = """
+ Continue under the new account?
+ ❯ 1. Go Back
+   2. Continue
+ Esc to cancel
+"""
+BACK = "> \n /remote-control is active\n"
+
+# Screens that only mention the dialogs (the review's probe and friends).
+MENTIONS = [
+    '⏺ Reading the diff:\n  ACCOUNT_DIALOG = "belongs to another account"\n\n> \n  ? for shortcuts\n',
+    "⏺ The agent was at:" + DIALOG + "\n> \n  ? for shortcuts\n",
+    "⏺ This session belongs to another account, it said.\n"
+    " 4. Continue, and don't ask again\n\n> \n  ? for shortcuts\n",
+    "⏺ settle presses Esc on: You have 1 unsent feedback draft — Esc to discard and exit\n"
+    "\n> \n  ? for shortcuts\n",
+    " Allow this command?\n  grep 'This session belongs to another account' x\n"
+    " ❯ 1. Yes\n   2. No\n Esc to cancel\n",
+]
+
+
+@pytest.mark.parametrize("text", MENTIONS)
+def test_a_screen_that_only_mentions_the_dialog_stops_nothing(auth_home: Path, monkeypatch,
+                                                               text: str) -> None:
+    cfg = _cfg(auth_home, alert_cmd="true", host="host1")
+    a = _agent(auth_home, "reviewer")
+    monkeypatch.setattr(ca, "send_alert", _Alerts())
+    monkeypatch.setattr(ca, "screen", lambda sid: text)
+    assert ca.account_dialog(text) is None and not ca.feedback_draft(text)
+    assert not ca.Supervisor(cfg)._account_dialog(a)
+    assert not ca.read_json(a.json_path).get("stopped")
+
+
+@pytest.mark.parametrize("text", MENTIONS)
+def test_settle_types_nothing_on_a_screen_that_only_mentions_it(home: Path, monkeypatch,
+                                                                text: str) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    panes = _Panes(monkeypatch, {a.sid: [text]})
+    ca.settle([a], wait=10, poll=1, clock=panes.clock, sleep=panes.sleep)
+    assert panes.keys == [] and panes.stopped == []
+
+
+def test_the_real_dialogs_are_found() -> None:
+    assert ca.account_dialog(DIALOG) and ca._option(ca.account_dialog(DIALOG), ca.DONT_ASK) == "4"
+    assert ca.confirm_dialog(CONFIRM) and ca.account_dialog(CONFIRM) is None
+    assert ca.feedback_draft("x\n You have 1 unsent feedback draft — Enter to review & send"
+                             " · Esc to discard and exit\n")
+
+
+def test_settle_answers_the_dialog_restarts_once_and_wakes(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    panes = _Panes(monkeypatch, {a.sid: [DIALOG, CONFIRM, "> \n", BACK]})
+    lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert ok
+    assert [k for _, k in panes.keys][:2] == [("4",), ("2",)]
+    assert panes.stopped == [a.sid]                    # once, for remote control
+    assert panes.keys[-1] == (a.sid, ("Enter",)) and panes.keys[-2][1] == (ca.WAKE,)
+    assert lines == [f"Builder ({a.sid}): remote control yes; back at work, woken"]
+
+
+def test_settle_reads_remote_control_from_the_record_when_the_screen_lost_it(
+        home: Path, monkeypatch) -> None:
+    # Claude Code draws on the alternate screen, so tmux keeps no scrollback:
+    # a busy agent's "/remote-control is active" line is gone in seconds, but
+    # its transcript still says so.
+    cfg = _cfg(home)
+    a, b = ca.create(cfg, "Builder"), ca.create(cfg, "Other")
+    busy = "⏺ Running 1 shell command…\n\n* Thinking… (1m 30s)\n"
+    panes = _Panes(monkeypatch, {a.sid: [busy], b.sid: [busy]})
+    for x in (a, b):
+        ca.project_dir(x.real).mkdir(parents=True, exist_ok=True)
+    _record(a, _rc("/remote-control is active · Continue here", time.time(),
+                   subtype="bridge_status"))
+    _record(b, _rc("/remote-control is active · Continue here", time.time() - 3600,
+                   subtype="bridge_status"))  # the previous process's: doesn't count
+    lines, ok = ca.settle([a, b], wait=10, poll=1, clock=panes.clock, sleep=panes.sleep)
+    assert not ok
+    assert lines[0] == f"Builder ({a.sid}): remote control yes; back at work, woken"
+    assert lines[1].startswith(f"Other ({b.sid}): remote control no; stuck at")
+
+
+def test_settle_stops_one_without_dont_ask_again(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    neither = DIALOG.replace("   4. Continue, and don’t ask again for old → new\n", "") \
+        .replace("   3. Copy to new@example.com and continue\n", "")
+    panes = _Panes(monkeypatch, {a.sid: [neither]})
+    lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert not ok and panes.keys == []
+    assert ca.read_json(a.json_path)["stopped"] is True
+    assert "offers neither \"don't ask again\" nor a copy" in lines[0]
+
+
+NO_DONT_ASK = DIALOG.replace("   4. Continue, and don’t ask again for old → new\n", "")
+
+
+def _copying(monkeypatch, panes: _Panes, a, new: str, key: str = "3") -> None:
+    """Pressing the copy choice files the copy's conversation, as Claude Code does."""
+    def keys(sid, *k, literal=False):
+        panes.keys.append((sid, k))
+        if sid == a.sid and k == (key,):
+            _conversation(a.real, new)
+    monkeypatch.setattr(ca, "_keys", keys)
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_settle_copies_a_session_the_dialog_offers_no_dont_ask_for(
+        home: Path, monkeypatch, linked: bool) -> None:
+    cfg = _cfg(home)
+    elsewhere = home / "work"
+    elsewhere.mkdir()
+    a = ca.create(cfg, "Builder", dir=str(elsewhere) if linked else None,
+                  model="claude-opus-5-5", env={"XMPP_AUTO_JOIN": ""}, account="acct-new")
+    _conversation(a.real, a.sid, age=60)
+    (a.real / "notes.txt").write_text("work in progress\n")
+    new = str(uuid.uuid4())
+    panes = _Panes(monkeypatch, {a.sid: [NO_DONT_ASK, "> \n"], new: ["> \n", BACK]})
+    _copying(monkeypatch, panes, a, new)
+    lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert ok, lines
+    assert panes.keys[0] == (a.sid, ("3",))
+    assert panes.stopped == [a.sid]                   # the copy, stopped to resume as itself
+    b = ca.Agent(new, cfg.root, ca.read_json(cfg.root / f"{new}.json"))
+    assert b.meta == {"name": "Builder", "model": "claude-opus-5-5",
+                      "env": {"XMPP_AUTO_JOIN": ""}, "account": "acct-new",
+                      "copied_from": a.sid}
+    assert (b.real / "notes.txt").read_text() == "work in progress\n"
+    assert ca.has_transcript(b.real, new)
+    assert not a.json_path.exists() and (cfg.root / ".retired" / f"{a.sid}.json").exists()
+    assert [x.sid for x in ca.list_agents(cfg.root)] == [new]
+    assert panes.keys[-1] == (new, ("Enter",)) and panes.keys[-2][1] == (ca.WAKE,)
+    assert lines == [f"Builder ({new}): remote control yes; back at work, woken; carries on "
+                     f"as a copy of {a.sid}, under a new session ID and so a new XMPP address"]
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_a_failed_move_to_the_copy_leaves_the_old_agent(home: Path, monkeypatch,
+                                                         linked: bool) -> None:
+    cfg = _cfg(home)
+    elsewhere = home / "work"
+    elsewhere.mkdir()
+    a = ca.create(cfg, "Builder", dir=str(elsewhere) if linked else None, model="m")
+    _conversation(a.real, a.sid, age=60)
+    (a.real / "notes.txt").write_text("kept\n")
+    new = str(uuid.uuid4())
+    _conversation(a.real, new)
+    monkeypatch.setattr(ca, "stop", lambda *sids, wait=20.0: None)
+    real_save = ca.Agent.save
+
+    def save(self):
+        if self.sid == new:
+            raise OSError("disk full")
+        real_save(self)
+    monkeypatch.setattr(ca.Agent, "save", save)
+    with pytest.raises(OSError):
+        ca.take_copy(a, new)
+    assert [x.sid for x in ca.list_agents(cfg.root)] == [a.sid]
+    assert ca.read_json(a.json_path)["stopped"] is True
+    assert (a.real / "notes.txt").read_text() == "kept\n"
+    assert a.worktree.is_symlink() == linked
+    assert not (cfg.root / f"{new}.worktree").exists()
+    assert not (cfg.root / f"{new}.json").exists()
+
+
+def test_auth_alerts_for_each_agent_moved_onto_a_copy(auth_home: Path, monkeypatch) -> None:
+    cfg = _cfg(auth_home, alert_cmd="true", host="host1")
+    _saved(auth_home, "second", "uuid-b")
+    _saved(auth_home, "first", "uuid-a")
+    a = _agent(auth_home, "reviewer")
+    alerts = _Alerts()
+    monkeypatch.setattr(ca, "send_alert", alerts)
+    new = ca.Agent(str(uuid.uuid4()), cfg.root, {"name": "reviewer"})
+
+    def settle(agents, copied=None, **kw):
+        copied.append((new, a.sid))
+        return [], True
+    monkeypatch.setattr(ca, "settle", settle)
+    ca.cmd_auth(cfg, _args(name="second"))
+    [(event, text)] = alerts.sent
+    assert event == "session-copied"
+    assert f"session {a.sid} is now {new.sid}" in text and "XMPP address" in text
+
+
+def test_settle_confirms_a_copy_then_takes_it(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    _conversation(a.real, a.sid, age=60)
+    new = str(uuid.uuid4())
+    panes = _Panes(monkeypatch, {a.sid: [NO_DONT_ASK, CONFIRM, "> \n"], new: [BACK]})
+    _copying(monkeypatch, panes, a, new)
+    lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert ok and [k for _, k in panes.keys][:2] == [("3",), ("2",)]
+    assert (cfg.root / f"{new}.json").exists()
+
+
+def test_settle_waits_for_the_copy_while_a_dialog_is_up(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    _conversation(a.real, a.sid, age=60)
+    new = str(uuid.uuid4())
+    # The copy's file is there, but the pane still shows a dialog: not taken yet.
+    panes = _Panes(monkeypatch, {a.sid: [NO_DONT_ASK,
+                                         CONFIRM.replace("2. Continue", "2. Keep going")]})
+    _copying(monkeypatch, panes, a, new)
+    lines, ok = ca.settle([a], wait=30, clock=panes.clock, sleep=panes.sleep)
+    assert not ok and not (cfg.root / f"{new}.json").exists() and a.json_path.exists()
+
+
+def test_settle_reports_a_copy_that_never_appears(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    _conversation(a.real, a.sid, age=60)
+    panes = _Panes(monkeypatch, {a.sid: [NO_DONT_ASK, "> \n"]})
+    lines, ok = ca.settle([a], wait=30, clock=panes.clock, sleep=panes.sleep)
+    assert not ok and panes.stopped == [] and a.json_path.exists()
+    assert [k for _, k in panes.keys] == [("3",)]
+
+
+def test_dont_ask_again_is_preferred_to_a_copy(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    panes = _Panes(monkeypatch, {a.sid: [DIALOG, CONFIRM, "> \n", BACK]})
+    ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert panes.keys[0] == (a.sid, ("4",))
+
+
+def test_the_copy_choice_is_found_by_its_words_not_its_place() -> None:
+    moved = (" This session belongs to another account\n"
+             " ❯ 1. Copy to new@example.com and continue\n   2. Exit Claude Code\n"
+             " Esc to cancel\n")
+    assert ca._option(ca.account_dialog(moved), ca.COPY) == "1"
+    assert ca._option(ca.account_dialog(DIALOG), ca.COPY) == "3"
+
+
+def test_settle_discards_a_feedback_draft(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    draft = "You have 1 unsent feedback draft — Enter to review & send · Esc to discard and exit"
+    panes = _Panes(monkeypatch, {a.sid: [draft, BACK]})
+    lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert ok and panes.keys[0] == (a.sid, ("Escape",))
+
+
+def test_settle_reports_what_it_cant_clear_and_gives_up_in_time(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a, b = ca.create(cfg, "Builder"), ca.create(cfg, "Reviewer")
+    login = " Select login method:\n ❯ 1. Claude account\n   2. Console\n Esc to cancel\n"
+    panes = _Panes(monkeypatch, {a.sid: [login], b.sid: [BACK]})
+    lines, ok = ca.settle([a, b], wait=30, clock=panes.clock, sleep=panes.sleep)
+    assert not ok
+    assert lines[0].startswith(f"Builder ({a.sid}): remote control no; stuck at: Select login")
+    assert lines[1].endswith("back at work, woken")
+    # The dialog is pressed at most TRIES times, never looping.
+    stuck = _Panes(monkeypatch, {a.sid: [DIALOG]})
+    ca.settle([a], wait=60, clock=stuck.clock, sleep=stuck.sleep)
+    assert len(stuck.keys) == ca.TRIES
+
+
+def test_auth_reports_and_exits_1_when_one_doesnt_come_back(auth_home: Path, monkeypatch,
+                                                            capsys) -> None:
+    cfg = _cfg(auth_home)
+    _saved(auth_home, "second", "uuid-b")
+    _saved(auth_home, "first", "uuid-a")
+    _agent(auth_home, "reviewer")
+    monkeypatch.setattr(ca, "settle", lambda agents, **kw: (["reviewer (x): stuck at: y"], False))
+    with pytest.raises(SystemExit, match="not every agent came back"):
+        ca.cmd_auth(cfg, _args(name="second"))
+    assert "reviewer (x): stuck at: y" in capsys.readouterr().out
+    assert ca.switching_since() is None
+
+
+@pytest.mark.parametrize("before", [None, True])
+def test_a_failed_adopt_replace_leaves_the_old_agent_as_it_was(home: Path, monkeypatch,
+                                                               tmp_path: Path, before) -> None:
+    cfg = _cfg(home)
+    work = tmp_path / "work"
+    work.mkdir()
+    old = ca.Agent(str(uuid.uuid4()), cfg.root, {"name": "Builder", "stopped": before})
+    old.worktree.symlink_to(work)
+    old.save()
+    _conversation(work, str(uuid.uuid4()))
+    monkeypatch.setattr(ca, "stop", lambda *sids, wait=20.0: None)
+    real_save = ca.Agent.save
+
+    def save(self):
+        if self.sid != old.sid:
+            raise OSError("disk full")
+        real_save(self)
+    monkeypatch.setattr(ca.Agent, "save", save)
+    with pytest.raises(SystemExit):
+        ca.cmd_adopt(cfg, _args(session=None, dir=str(work), name="Builder", move=False,
+                                dry_run=False, grace=0, wait=0, replace=True))
+    assert ca.read_json(old.json_path).get("stopped") == before
+
+
+def test_auth_marks_the_switch_afresh_before_its_check(auth_home: Path, monkeypatch) -> None:
+    cfg = _cfg(auth_home)
+    _saved(auth_home, "second", "uuid-b")
+    _saved(auth_home, "first", "uuid-a")
+    _agent(auth_home, "reviewer")
+    marks = []
+    real = ca.mark_switching
+    monkeypatch.setattr(ca, "mark_switching", lambda on: (marks.append(on), real(on)))
+    monkeypatch.setattr(ca, "settle", lambda agents, **kw: (marks.append("settle"), ([], True))[1])
+    ca.cmd_auth(cfg, _args(name="second"))
+    assert marks[-3:] == [True, "settle", False]
+
+
+def test_adopt_replace_keeps_model_and_env_and_retires_the_old(home: Path, monkeypatch,
+                                                              tmp_path: Path) -> None:
+    cfg = _cfg(home)
+    work = tmp_path / "work"
+    work.mkdir()
+    old = ca.Agent(str(uuid.uuid4()), cfg.root, {"name": "Builder", "model": "opus",
+                                                 "env": {"XMPP_AUTO_JOIN": ""}})
+    old.worktree.symlink_to(work)
+    old.save()
+    copy = str(uuid.uuid4())
+    _conversation(work, copy)
+    monkeypatch.setattr(ca, "stop", lambda *sids, wait=20.0: None)
+    with pytest.raises(SystemExit, match="--replace"):
+        ca.cmd_adopt(cfg, _args(session=None, dir=str(work), name="Builder", move=False,
+                                dry_run=False, grace=0, wait=0, replace=False))
+    ca.cmd_adopt(cfg, _args(session=None, dir=str(work), name="Builder", move=False,
+                            dry_run=False, grace=0, wait=0, replace=True))
+    agents = ca.list_agents(cfg.root)
+    assert [(x.sid, x.meta.get("model"), x.meta.get("env")) for x in agents] == [
+        (copy, "opus", {"XMPP_AUTO_JOIN": ""})]
+    assert (cfg.root / ".retired" / f"{old.sid}.json").exists()
+
+# --- usage alerts (#4) --------------------------------------------------------------
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1_000_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def rot(auth_home: Path, monkeypatch):
+    """Three saved accounts, a, b and c; a is live. Returns a maker of
+    (UsageWatch, alerts, clock, usage) where usage is the list read returns."""
+    for uid in ("c", "b", "a"):
+        _login(auth_home, f"uuid-{uid}", f"tok-{uid}")
+        ca.save_live(uid)
+    alerts = _Alerts()
+    monkeypatch.setattr(ca, "send_alert", alerts)
+    switched = []
+    monkeypatch.setattr(ca, "put_live", lambda parts: switched.append(parts))
+    monkeypatch.setattr(ca, "stop", lambda *sids, wait=20.0: switched.append(sids))
+
+    def make(accounts=("a", "b", "c"), **kw):
+        cfg = _cfg(auth_home, alert_cmd="true", host="host1", accounts=list(accounts), **kw)
+        usage = {"windows": [(10.0, None)]}
+        clock = _Clock()
+        w = ca.UsageWatch(cfg, read=lambda: usage["windows"], clock=clock)
+        w.switched = switched
+        return w, alerts, clock, usage
+    return make
+
+
+def _live_name() -> str:
+    return ca.live_account()["claudeAiOauth"]["accountUuid"].removeprefix("uuid-")
+
+
+def _tick(r, clock, agents=()) -> None:
+    clock.now += ca.USAGE_EVERY_S
+    r.check(list(agents))
+
+
+def test_it_alerts_at_the_threshold_and_never_switches(rot) -> None:
+    r, alerts, clock, usage = rot()
+    usage["windows"] = [(97.9, None), (50.0, None)]
+    _tick(r, clock)
+    assert alerts.sent == []
+    reset = clock.now + 7200
+    usage["windows"] = [(98.0, reset), (50.0, None)]
+    _tick(r, clock)
+    [(event, text)] = alerts.sent
+    assert event == "usage-high"
+    assert text == (f"host1: a is at 98% of a usage window (it resets {ca._clock_text(reset)})."
+                    " Saved accounts: a (in use), b (usage unknown until in use), "
+                    "c (usage unknown until in use). To move every agent: "
+                    "`claude-agents auth NAME`.")
+    assert _live_name() == "a" and r.switched == []
+
+
+def test_once_per_window_and_again_after_it_drops(rot) -> None:
+    r, alerts, clock, usage = rot()
+    usage["windows"] = [(99.0, None)]
+    for _ in range(3):
+        _tick(r, clock)
+    assert len(alerts.sent) == 1
+    usage["windows"] = [(20.0, None)]
+    _tick(r, clock)
+    usage["windows"] = [(99.0, None)]
+    _tick(r, clock)
+    assert len(alerts.sent) == 2
+
+
+def test_a_used_up_account_is_named_so_after_a_switch_by_hand(rot) -> None:
+    r, alerts, clock, usage = rot()
+    reset = clock.now + 7200
+    usage["windows"] = [(99.0, reset)]
+    _tick(r, clock)
+    # A person switches to b by hand (`auth b`), and b fills up too.
+    conf_p, cred_p = ca._live_files()
+    saved_b = ca.saved_accounts()["b"]
+    conf_p.write_text(json.dumps({"oauthAccount": saved_b["oauthAccount"]}))
+    cred_p.write_text(json.dumps({"claudeAiOauth": saved_b["claudeAiOauth"]}))
+    _tick(r, clock)
+    text = alerts.sent[-1][1]
+    assert text.startswith("host1: b is at 99%")
+    assert f"a (used up until {ca._clock_text(reset)})" in text and "b (in use)" in text
+
+
+def test_a_name_not_saved_is_said_to_be(rot) -> None:
+    r, alerts, clock, usage = rot(accounts=("a", "d"))
+    usage["windows"] = [(99.0, None)]
+    _tick(r, clock)
+    assert "d (not saved)" in alerts.sent[0][1]
+
+
+def test_the_threshold_is_configurable(rot, tmp_path: Path) -> None:
+    (tmp_path / "c.env").write_text("AGENTS_ACCOUNTS=a, b\nAGENTS_USAGE_ALERT_AT=90\n")
+    cfg = ca.load_config(tmp_path / "c.env")
+    assert (cfg.accounts, cfg.alert_at) == (["a", "b"], 90.0)
+    assert ca.load_config(tmp_path / "none.env").accounts == []
+    for bad in ("high", "0", "150"):
+        (tmp_path / "b.env").write_text(f"AGENTS_ACCOUNTS=a\nAGENTS_USAGE_ALERT_AT={bad}\n")
+        assert ca.load_config(tmp_path / "b.env").alert_at == 98.0
+
+
+def test_unknown_usage_alerts_once_after_an_hour(rot) -> None:
+    r, alerts, clock, usage = rot()
+    usage["windows"] = None
+    for _ in range(int(ca.UNKNOWN_ALERT_S // ca.USAGE_EVERY_S) + 3):
+        _tick(r, clock)
+    assert [e for e, _ in alerts.sent] == ["usage-unknown"]
+    usage["windows"] = [(5.0, None)]
+    _tick(r, clock)
+    usage["windows"] = None
+    _tick(r, clock)
+    assert len(alerts.sent) == 1
+
+
+def test_no_second_read_until_the_interval(rot) -> None:
+    r, alerts, clock, usage = rot()
+    reads = []
+    r.read = lambda: reads.append(1) or [(10.0, None)]
+    _tick(r, clock)
+    r.check([])
+    r.check([])
+    assert len(reads) == 1
+
+
+def test_email_shaped_names_turn_alerts_off(rot, capsys) -> None:
+    r, alerts, clock, usage = rot(accounts=("a", "x@example.com"))
+    assert r.cfg.accounts == []
+    out = capsys.readouterr().out
+    assert "1 name(s)" in out and "example.com" not in out
+    usage["windows"] = [(99.0, None)]
+    _tick(r, clock)
+    assert alerts.sent == []
+
+
+class _Opener:
+    def __init__(self, body=None, exc=None) -> None:
+        self.body, self.exc, self.requests = body, exc, []
+
+    def open(self, req, timeout=None):
+        self.requests.append(req)
+        if self.exc:
+            raise self.exc
+        import io
+        return io.BytesIO(json.dumps(self.body).encode())
+
+
+def _with_access_token(token: str) -> None:
+    conf_p, cred_p = ca._live_files()
+    cred = ca.read_json(cred_p)
+    cred["claudeAiOauth"]["accessToken"] = token
+    cred_p.write_text(json.dumps(cred))
+
+
+def test_the_read_sends_the_token_in_a_header_only(auth_home: Path) -> None:
+    _login(auth_home, "uuid-a", "tok-a")
+    _with_access_token("secret-access")
+    op = _Opener({"five_hour": {"utilization": 42.0, "resets_at": "2026-12-04T20:00:00Z"},
+                  "seven_day": {"utilization": 7, "resets_at": None}, "other": None})
+    got = ca.read_usage(op)
+    assert got == [(42.0, ca._epoch("2026-12-04T20:00:00Z")), (7.0, None)]
+    req = op.requests[0]
+    assert req.full_url == ca.USAGE_URL and "secret-access" not in req.full_url
+    assert req.get_header("Authorization") == "Bearer secret-access"
+    assert req.get_header("Anthropic-beta") == "oauth-2025-04-20"
+
+
+def test_a_failed_read_logs_its_type_only(auth_home: Path, capsys) -> None:
+    _login(auth_home, "uuid-a", "tok-a")
+    _with_access_token("secret-access")
+    assert ca.read_usage(_Opener(exc=OSError("refused for secret-access body"))) is None
+    out = capsys.readouterr().out
+    assert "OSError" in out and "secret" not in out and "body" not in out
+    assert ca.read_usage(_Opener({"nothing": 1})) is None
+
+
+def test_the_opener_follows_no_redirect_and_no_proxy(monkeypatch) -> None:
+    monkeypatch.setenv("https_proxy", "http://proxy.invalid:1")
+    op = ca._usage_opener()
+    kinds = {type(h).__name__: h for h in op.handlers}
+    assert "_NoRedirect" in kinds and "HTTPRedirectHandler" not in kinds
+    # The empty ProxyHandler keeps build_opener's default (which reads
+    # https_proxy) out, and adds none of its own.
+    assert "ProxyHandler" not in kinds
+    assert kinds["_NoRedirect"].redirect_request() is None
+
+
+def test_the_token_is_never_in_an_alert_or_log(rot, capsys) -> None:
+    r, alerts, clock, usage = rot()
+    _with_access_token("secret-access")
+    usage["windows"] = [(99.0, None)]
+    _tick(r, clock)
+    usage["windows"] = None
+    for _ in range(20):
+        _tick(r, clock)
+    said = capsys.readouterr().out + "".join(t for _, t in alerts.sent)
+    assert "secret" not in said and "tok-" not in said
+
+
+# --- the usage push (issue #13) ------------------------------------------------------
+
+PUSH_TOKEN = "ab" * 32
+
+
+class _PushOpener:
+    def __init__(self, exc=None) -> None:
+        self.exc, self.requests, self.timeouts = exc, [], []
+
+    def open(self, req, timeout=None):
+        self.requests.append(req)
+        self.timeouts.append(timeout)
+        if self.exc:
+            raise self.exc
+        import io
+        return io.BytesIO(b"secret reply body")
+
+
+def _pusher(tmp_path: Path, monkeypatch, *, accounts=(), url="https://inbox.invalid/push",
+            token=PUSH_TOKEN, mode=0o600):
+    monkeypatch.setattr(ca, "send_alert", _Alerts())
+    tf = tmp_path / "push.token"
+    if token is not None:
+        tf.write_text(token + "\n")
+        tf.chmod(mode)
+    cfg = _cfg(tmp_path, accounts=list(accounts), push_url=url, push_token_file=tf)
+    usage = {"windows": [(10.0, None)]}
+    clock = _Clock()
+    op = _PushOpener()
+    w = ca.UsageWatch(cfg, read=lambda: usage["windows"], clock=clock, push_opener=op)
+    return w, op, clock, usage
+
+
+def _pushed(op) -> list[dict]:
+    return [json.loads(r.data) for r in op.requests]
+
+
+def test_each_read_pushes_its_state_without_accounts(tmp_path: Path, monkeypatch) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    for windows in ([(10.0, None)], [(98.0, None), (5.0, None)], [(100.0, None)], None):
+        usage["windows"] = windows
+        _tick(w, clock)
+    assert [p["state"] for p in _pushed(op)] == [0, 1, 2, 3]
+    assert all(set(p) == {"generated", "state"} for p in _pushed(op))
+    assert _pushed(op)[0]["generated"] == int(clock.now - 3 * ca.USAGE_EVERY_S)
+    req = op.requests[0]
+    assert req.get_method() == "POST" and req.full_url == "https://inbox.invalid/push"
+    assert req.get_header("Authorization") == f"Bearer {PUSH_TOKEN}"
+    assert req.get_header("Content-type") == "application/json"
+    assert req.get_header("User-agent") == "claude-agents"
+    assert PUSH_TOKEN not in req.full_url and op.timeouts == [10.0] * 4
+
+
+def test_the_mark_follows_the_alert_setting(tmp_path: Path, monkeypatch) -> None:
+    assert ca.usage_state([(89.9, None)], 90.0) == 0
+    assert ca.usage_state([(90.0, None)], 90.0) == 1
+    assert ca.usage_state([(20.0, None), (100.0, None)], 90.0) == 2
+    assert ca.usage_state(None, 90.0) == 3
+
+
+def test_it_pushes_at_most_once_a_minute(tmp_path: Path, monkeypatch) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    w.push(0, 1000.0)
+    w.push(1, 1059.0)
+    w.push(2, 1060.0)
+    assert [p["state"] for p in _pushed(op)] == [0, 2]
+
+
+def test_no_token_file_means_no_push_logged_once(tmp_path: Path, monkeypatch, capsys) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch, token=None)
+    for _ in range(3):
+        _tick(w, clock)
+    assert op.requests == []
+    assert capsys.readouterr().out.count("not pushing") == 1
+
+
+def test_a_token_others_can_read_or_not_hex_is_refused(tmp_path: Path, monkeypatch,
+                                                       capsys) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch, mode=0o644)
+    _tick(w, clock)
+    (tmp_path / "x").mkdir()
+    w2, op2, clock2, _ = _pusher(tmp_path / "x", monkeypatch, token="not-a-token")
+    _tick(w2, clock2)
+    out = capsys.readouterr().out
+    assert op.requests == [] and op2.requests == []
+    assert "mode 600" in out and "64 hex" in out and PUSH_TOKEN not in out
+
+
+def test_a_fixed_token_file_is_picked_up_without_a_restart(tmp_path: Path, monkeypatch) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch, token=None)
+    _tick(w, clock)
+    tf = w.cfg.push_token_file
+    tf.write_text(PUSH_TOKEN)
+    tf.chmod(0o600)
+    _tick(w, clock)
+    assert len(op.requests) == 1
+
+
+def test_a_failed_push_logs_its_type_only(tmp_path: Path, monkeypatch, capsys) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch)
+    op.exc = OSError(f"refused {PUSH_TOKEN} with a reply body")
+    _tick(w, clock)
+    out = capsys.readouterr().out
+    assert "usage push: failed (OSError)" in out
+    assert PUSH_TOKEN not in out and "reply" not in out
+
+
+def test_a_plain_http_push_url_turns_the_push_off(tmp_path: Path, monkeypatch, capsys) -> None:
+    w, op, clock, usage = _pusher(tmp_path, monkeypatch, url="http://inbox.invalid/push")
+    _tick(w, clock)
+    assert op.requests == [] and "isn't https://" in capsys.readouterr().out
+
+
+def test_the_push_carries_no_account_name(rot, tmp_path: Path, monkeypatch) -> None:
+    r, alerts, clock, usage = rot()
+    tf = tmp_path / "push.token"
+    tf.write_text(PUSH_TOKEN)
+    tf.chmod(0o600)
+    r.cfg.push_url, r.cfg.push_token_file = "https://inbox.invalid/push", tf
+    r.push_opener = op = _PushOpener()
+    usage["windows"] = [(99.0, None)]
+    _tick(r, clock)
+    assert [p["state"] for p in _pushed(op)] == [1]
+    assert alerts.sent and alerts.sent[0][0] == "usage-high"
+    assert b"uuid-" not in op.requests[0].data and b'"a"' not in op.requests[0].data
+
+
+def test_the_push_settings_load_from_the_config(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    conf = tmp_path / "config.env"
+    conf.write_text("AGENTS_USAGE_PUSH_URL=https://inbox.invalid/push\n"
+                    "AGENTS_USAGE_PUSH_TOKEN_FILE=~/t/push.token\n")
+    cfg = ca.load_config(conf)
+    assert cfg.push_url == "https://inbox.invalid/push"
+    assert cfg.push_token_file == tmp_path / "t/push.token"
+    assert "AGENTS_USAGE_PUSH_URL" not in cfg.session_env
+
+
+# Claude Code 2.1.33x draws the account dialog unnumbered: only the
+# arrow keys and Enter choose, and the footer is new too.
+RULE = "─" * 60 + "\n"
+NEW_DIALOG = (" ⏺ earlier work\n\n" + RULE +
+              "  This session belongs to another account\n\n"
+              "  Started as    old@example.com\n"
+              "  Logged in as  new@example.com\n\n"
+              "  ❯ Exit Claude Code\n"
+              "    Change login\n"
+              "    Copy to new@example.com and continue\n"
+              "    Continue, and don't ask again for old@example.com → new@example.com\n\n\n"
+              "  Enter to confirm · Esc to exit\n")
+
+
+def _cursor_on(screen: str, words: str) -> str:
+    """The same dialog with the cursor moved to the choice starting ``words``."""
+    lines = [("    " + line.lstrip(" ❯")) if line.lstrip().startswith("❯") else line
+             for line in screen.split("\n")]
+    return "\n".join(("  ❯ " + line.strip()) if line.strip().startswith(words) else line
+                     for line in lines)
+
+
+NEW_AT_DONT_ASK = _cursor_on(NEW_DIALOG, "Continue, and")
+NEW_NO_DONT_ASK = NEW_DIALOG.replace(
+    "    Continue, and don't ask again for old@example.com → new@example.com\n", "")
+
+
+def test_the_unnumbered_account_dialog_is_seen_and_its_choices_found() -> None:
+    block = ca.account_dialog(NEW_DIALOG)
+    assert block is not None and block[0] == "This session belongs to another account"
+    assert block[ca._choice(block, ca.DONT_ASK)].startswith("Continue, and don't ask again")
+    assert block[ca._choice(block, ca.COPY)].startswith("Copy to new@example.com")
+    assert ca.waiting_prompt(NEW_DIALOG).startswith("This session belongs to another account")
+    # Quoted in the conversation, with the prompt below it: not a dialog.
+    assert ca.account_dialog("⏺ It showed:\n" + NEW_DIALOG + "\n> \n  ? for shortcuts\n") is None
+
+
+def test_the_account_dialog_under_an_upper_block_rule_is_seen() -> None:
+    # The rule above the dialog can be ▔, with the conversation above it:
+    # the block must start at that rule, not at the conversation.
+    screen = ("  ⎿  You've hit your limit\n" * 3 +
+              NEW_DIALOG.replace(RULE, "▔" * 60 + "\n"))
+    block = ca.account_dialog(screen)
+    assert block is not None and block[0] == "This session belongs to another account"
+    assert block[ca._choice(block, ca.DONT_ASK)].startswith("Continue, and don't ask again")
+
+
+def test_settle_moves_the_cursor_to_dont_ask_then_confirms(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    panes = _Panes(monkeypatch, {a.sid: [NEW_DIALOG, NEW_AT_DONT_ASK, "> \n", BACK]})
+    lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert ok, lines
+    assert [k for _, k in panes.keys][:2] == [("Down", "Down", "Down"), ("Enter",)]
+    assert panes.stopped == [a.sid]                    # once, so remote control starts
+    assert panes.keys[-1] == (a.sid, ("Enter",)) and panes.keys[-2][1] == (ca.WAKE,)
+    assert lines == [f"Builder ({a.sid}): remote control yes; back at work, woken"]
+
+
+def test_settle_never_presses_enter_before_the_cursor_is_seen_on_the_choice(
+        home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    panes = _Panes(monkeypatch, {a.sid: [NEW_DIALOG]})   # the cursor never moves
+    lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert not ok
+    assert all(k[0] == "Down" for _, k in panes.keys) and len(panes.keys) == ca.MOVES + 1
+    assert ca.read_json(a.json_path)["stopped"] is True
+    assert "couldn't move the account dialog's cursor" in lines[0]
+
+
+def test_settle_moves_to_copy_when_there_is_no_dont_ask(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    _conversation(a.real, a.sid, age=60)
+    new = str(uuid.uuid4())
+    at_copy = _cursor_on(NEW_NO_DONT_ASK, "Copy to")
+    panes = _Panes(monkeypatch, {a.sid: [NEW_NO_DONT_ASK, at_copy, "> \n"], new: [BACK]})
+    _copying(monkeypatch, panes, a, new, key="Enter")
+    lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert ok, lines
+    assert [k for _, k in panes.keys][:2] == [("Down", "Down"), ("Enter",)]
+    assert (cfg.root / f"{new}.json").exists()
+
+
+def test_settle_confirms_an_unnumbered_go_back_continue(home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    confirm = (RULE + "  Continue under the new account?\n\n  ❯ Go Back\n    Continue\n\n"
+               "  Enter to confirm · Esc to exit\n")
+    at_continue = confirm.replace("❯ Go Back\n    Continue", "  Go Back\n  ❯ Continue")
+    panes = _Panes(monkeypatch, {a.sid: [NEW_AT_DONT_ASK, confirm, at_continue, "> \n", BACK]})
+    lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert ok, lines
+    assert [k for _, k in panes.keys][:3] == [("Enter",), ("Down",), ("Enter",)]
+
+
+def test_settle_stops_when_the_confirmation_cursor_never_reaches_continue(
+        home: Path, monkeypatch) -> None:
+    cfg = _cfg(home)
+    a = ca.create(cfg, "Builder")
+    confirm = (RULE + "  Continue under the new account?\n\n  ❯ Go Back\n    Continue\n\n"
+               "  Enter to confirm · Esc to exit\n")
+    panes = _Panes(monkeypatch, {a.sid: [NEW_AT_DONT_ASK, confirm]})  # the cursor never moves
+    lines, ok = ca.settle([a], clock=panes.clock, sleep=panes.sleep)
+    assert not ok
+    keys = [k for _, k in panes.keys]
+    assert keys[0] == ("Enter",)                       # the account dialog's choice
+    assert all(k == ("Down",) for k in keys[1:]) and len(keys) == 1 + ca.MOVES + 1
+    assert ca.read_json(a.json_path)["stopped"] is True
+    assert "couldn't move the confirmation's cursor" in lines[0]
+
+
+def test_the_unnumbered_dialog_outside_a_switch_stops_the_agent(auth_home: Path,
+                                                                monkeypatch) -> None:
+    cfg = _cfg(auth_home, alert_cmd="true", host="host1")
+    a = _agent(auth_home, "reviewer")
+    alerts = _Alerts()
+    monkeypatch.setattr(ca, "send_alert", alerts)
+    monkeypatch.setattr(ca, "screen", lambda sid: NEW_DIALOG)
+    assert ca.Supervisor(cfg)._account_dialog(a)
+    assert alerts.sent[0][0] == "account-dialog"
+
+
+def test_an_unnumbered_permission_dialog_counts_as_waiting() -> None:
+    text = (RULE + "  Bash command\n\n    rm -rf build\n\n  Do you want to proceed?\n"
+            "  ❯ Yes\n    No, and tell Claude what to do differently\n\n"
+            "  Enter to confirm · Esc to exit\n")
+    assert "rm -rf build" in ca.waiting_prompt(text)
+    assert ca.waiting_prompt("⏺ done\n\n> \n  ? for shortcuts\n") is None

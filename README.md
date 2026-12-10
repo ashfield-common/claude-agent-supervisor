@@ -70,10 +70,13 @@ under the new path, writes the JSON, and resumes it.
 claude-agents list                          agents, state, session IDs, claude.ai links
 claude-agents attach AGENT                  its terminal (tmux; detach with C-b d)
 
-claude-agents new NAME [--dir PATH | --repo PATH] [--prompt-file FILE]
+claude-agents new NAME [--dir PATH | --repo PATH] [--prompt-file FILE] [--model MODEL]
                                             a new agent: in a new directory, a symlink
                                             to PATH, or a new git worktree of PATH
                                             (FILE: its opening prompt, sent once)
+                                            (MODEL: its own, on every start; "model" in its JSON)
+                                            ("env" in its JSON: its own environment
+                                            over config.env's, e.g. XMPP_AUTO_JOIN)
 claude-agents fork AGENT NAME [--dir PATH]  a new agent from a copy of AGENT's conversation
 claude-agents rename AGENT NAME
 claude-agents stop AGENT                    pause it; it stays stopped
@@ -81,8 +84,11 @@ claude-agents start AGENT                   let it run again (resuming its conve
 claude-agents restart AGENT                 clean stop; the supervisor resumes it at once
 claude-agents retire AGENT                  stop it and move it to AGENTS_ROOT/.retired
 claude-agents revive AGENT                  move it back; it resumes where it left off
-claude-agents adopt (--session ID | --dir PATH) [--name NAME] [--move] [--dry-run]
+claude-agents adopt (--session ID | --dir PATH) [--name NAME] [--move] [--dry-run] [--replace]
                                             take over a session running elsewhere
+claude-agents auth [NAME [force|delete]]    the Claude account in use; switch every agent
+                                            to saved account NAME, or log in and save it;
+                                            force: log in afresh; delete: forget NAME
 ```
 
 In tmux, each agent is a session named by its session ID, with its one
@@ -121,6 +127,146 @@ message naming the agent, the host and what the dialog asks. It runs it once
 more when the dialog goes. The command decides where alerts go: chat, mail, a
 push service (`config.example.env` sends them to a chat room). Answer the
 dialog with `claude-agents attach AGENT`.
+
+**Not answering.** An agent out of credit, or at a dialog the screen check
+missed, goes on taking messages into its queue and never reads them. When an
+idle agent's transcript has ended in a queued, unread message for 15 minutes,
+the same command runs once (`$ALERT_EVENT` `not-answering`), and once more
+(`answering`) when it reads again.
+
+**A memory ceiling per agent.** An agent's tests run as its children, so
+one runaway test can take the whole host's memory and starve every other
+agent (one reached 38 GB in four minutes). With `AGENTS_MEMORY_MAX` set (e.g.
+`10G`), each agent runs in its own transient systemd scope with that
+`MemoryMax`, swap capped and `OOMPolicy=continue`, so the kernel kills the
+process that ran out and nothing else: not the agent's session, which
+systemd's default policy would stop along with it. It needs a user manager with the memory
+controller delegated; the supervisor tries a capped scope at startup and, if
+it can't make one, logs that and runs agents uncapped. A cap applies as each
+agent next starts (`claude-agents restart AGENT`).
+
+**A CPU weight per agent.** Every build or test an agent starts sizes
+itself to all the host's CPUs, so a few at once leave the host with far more
+runnable threads than cores, and everything else on it (a CI runner, say)
+gets a thin slice. With `AGENTS_CPU_WEIGHT` set (e.g. `25`; systemd's default
+is 100), each agent's scope gets that `CPUWeight`: under contention the CPUs
+are shared in proportion to weight instead. On an idle host it costs nothing.
+It uses the same scope as the memory ceiling, and applies as each agent
+next starts.
+
+**Remote Control after a login change.** When the machine's claude.ai login
+changes (a new plan, logging out and in), every session's Remote Control drops
+with "Remote Control disconnected … run /remote-control". The supervisor
+reads that from the session's transcript, not its screen: a resumed session
+repaints an old "disconnected" line before its new connection is up, and the
+transcript carries a time, so only a record written since this process
+started counts. Once the agent is idle, Remote Control has read as down on two
+checks 15 seconds apart, and no dialog is open, it types `/remote-control` for
+it (at most every 2 minutes per agent), which reconnects it to the account now
+logged in.
+
+**Switching Claude accounts.** `claude-agents auth` shows the account in use
+and the saved ones. `claude-agents auth NAME` switches every agent to saved
+account NAME: it stops them all, saves the live login back under its own name
+first (Claude replaces the refresh token as it runs), writes NAME's in, and
+lets them resume. For a NAME not yet saved, it saves the live account, logs
+out locally, runs `claude auth login` for you to complete, and saves the
+result as NAME; if that fails, the previous account is put back, and if there
+was none the agents stay stopped rather than resume at a login prompt. It
+refuses while any other `claude` process of yours runs. NAME is best the
+login's email, in any case (`claude-agents auth you@example.com`); it may also
+be any name of a-z, 0-9, `.`, `_`, `+`, `@` and `-`, up to 64, not starting
+with `.` or `-`. A live login with no saved name is saved under its email. A
+saved account is
+`~/.claude/claude-agents-account-NAME.json`, mode 600, holding the two parts
+of the login that `~/.claude.json` and `~/.claude/.credentials.json` keep.
+Like them, it is plain JSON on disk: on a host whose home directory isn't
+on an encrypted volume, every saved account's refresh token sits there
+unencrypted. Encrypt the volume that holds `/home`.
+
+`claude-agents auth NAME force` logs in afresh as NAME, ignoring its saved
+login (and replacing it), even when NAME is the account in use.
+`claude-agents auth NAME delete` deletes NAME's saved login, switching
+nothing; it refuses the account in use, and also drops the moves approved
+for NAME (below) unless a `claude` runs, which rewrites that file itself.
+
+**Every agent stays on the account it last ran under, unless `auth` moves
+it.** Claude Code asks before resuming a session under an account other
+than the one it started under ("This session belongs to another account"),
+and an unattended agent sits at that question unseen; its "don't ask
+again" answer is kept for the whole host, so it can't be the guard. So each
+agent's JSON records `account`, the account it last started under, and the
+supervisor starts an agent only under that account: one whose account
+differs is held, logged, and reported once through `AGENTS_ALERT_CMD`
+(`account-moved`) until `auth` moves it. Only a switch by `auth` moves
+agents, and only between two saved accounts: it records the new account for
+each and writes Claude Code's own approval of that one move
+(`approvedAccountMoves` in `~/.claude.json`), so the agents resume with no
+dialog. An agent last run under an account that isn't saved is not moved.
+An agent found at the dialog outside a switch is stopped and reported
+(`account-dialog`), never answered.
+
+**After a switch, `auth` checks that every agent comes back** (up to 4
+minutes). It reads each agent's screen; inside its own switch it answers
+the account dialog with "don't ask again" and confirms it (then restarts
+the agent once, since remote control doesn't start while the dialog is up),
+and discards an unsent feedback draft (Esc: nothing is sent). Where the
+account dialog has no "don't ask again" (the account the session started
+under isn't known to this one), it chooses "Copy to <account> and
+continue", found by its words, not its place in the list, and confirms it if
+asked. The copy is a new session with a new ID, so once its conversation is
+filed `auth` moves the agent onto it: same name, same directory, every field
+of its record but the ID, plus `copied_from`. The old record goes to
+`.retired` (nothing is deleted), and the supervisor resumes the copy, which
+also starts remote control. The agent's line in the report says it carries
+on as a copy, and so under a new XMPP address, and with `$AGENTS_ALERT_CMD`
+an alert (`session-copied`) names the old and new session IDs, since that
+address is how its peers reach it. The new record is written before the
+old one leaves, and a step that fails is undone, so the name always has an
+agent (the old one, stopped, if the move didn't finish). A dialog with neither choice
+stops the agent and leaves it for a person. Each agent that comes back at work with "/remote-control is
+active" is sent a short message saying it was restarted. It then prints one
+line per agent (name, session ID, remote control, state) and exits 1 if any
+didn't come back.
+
+**An alert when the account is nearly used up.** With `AGENTS_ACCOUNTS`
+(saved account names, in the order the alert lists them), the supervisor
+reads the live account's usage every 5 minutes (`GET
+https://api.anthropic.com/api/oauth/usage`, with the live access token in
+the `Authorization` header only, through no proxy and following no
+redirect). When any usage window reaches `AGENTS_USAGE_ALERT_AT` percent
+(default 98), it alerts once through `AGENTS_ALERT_CMD` (`usage-high`, with
+`$ALERT_AGENT` empty), naming the account in use, when its window resets,
+and each listed account with what it knows of it: in use, used up until a
+time (an account it saw at the mark while in use, until its window resets;
+an hour if the read gave no reset time; kept in the state directory's
+`accounts.json`), not saved, or unknown until in use (only the live
+account's usage can be read). A person then picks one and switches with
+`claude-agents auth NAME`. **It never switches by itself**: which account
+comes next matters, so that is the owner's choice for now. It alerts again
+only once the usage has dropped below the mark, or for another account. It
+says `usage-unknown` once when reads have failed for an hour; a failed read
+is logged by its type only. Since alerts carry the names, a name that looks
+like a login email turns the alerts off at start, with a log line that
+doesn't print it: save the accounts under plain names (`claude-agents auth
+work-1`). Unset: no reads.
+
+**Pushing the usage state.** With `AGENTS_USAGE_PUSH_URL` (an `https://`
+URL; any other turns it off with a log line), each usage read, every 5
+minutes, also POSTs `{"generated": <unix seconds>, "state": N}` there, with
+N 0 when every window is below `AGENTS_USAGE_ALERT_AT`, 1 at or above it, 2
+at 100%, and 3 when the read failed. It carries no account name and no other
+key. It reads usage even without `AGENTS_ACCOUNTS`, which only adds the
+alert. The bearer token is 64 hex digits (32 random bytes) in
+`AGENTS_USAGE_PUSH_TOKEN_FILE` (default
+`~/.config/claude-agents/usage-push.token`). The file must be the
+supervisor's user's and mode 600, and belongs on encrypted storage. It is
+read at each push, so a token put in place later is picked up without a
+restart. Without a usable file nothing is sent, which is logged once. The
+token goes in the `Authorization` header only, through no proxy and following
+no redirect, with a 10-second timeout, as `User-Agent: claude-agents` (the inbox's tunnel
+refuses urllib's default), and at most one push a minute. A
+failed push is logged by its type only, never the token or the reply.
 
 **Background forks.** Interrupting an agent at its terminal (Ctrl-C twice)
 while it has a background task running makes Claude Code offer "move to
@@ -170,7 +316,15 @@ server's sessions included, with its conversation:
 claude-agents adopt --session 3f2a…            # or --dir <its directory>
 claude-agents adopt --session 3f2a… --move     # relocate it into AGENTS_ROOT
 claude-agents adopt --session 3f2a… --dry-run
+claude-agents adopt --session 3f2a… --name Builder --replace
 ```
+
+With `--replace`, the session takes the place of the agent already called
+NAME, typically a copy of that agent's own session (Claude Code's "Copy to
+<account> and continue" makes one, under a new ID): it keeps that agent's
+`model` and `env`, the old agent is stopped just before and retired just
+after, so the name is never without an agent, and if adopting fails the old
+agent resumes as it was.
 
 It finds the session's directory, and the process running it, from Claude
 Code's session files (`~/.claude/sessions/*.json` lists every running
