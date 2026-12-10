@@ -556,6 +556,10 @@ def convert_legacy(cfg: Config, entry: Path) -> None:
 # --- tmux ---------------------------------------------------------------------------
 
 
+# Every agent's window size (see write_tmux_conf).
+COLS, ROWS = 300, 100
+
+
 def tmux(*args: str) -> subprocess.CompletedProcess:
     conf = state_dir() / "tmux.conf"
     return subprocess.run(["tmux", "-L", SOCKET, "-f", str(conf), *args],
@@ -568,6 +572,11 @@ def write_tmux_conf() -> None:
         "# Written by claude-agents.\n"
         "set -g remain-on-exit on\n"      # keep a dead pane, so its exit is seen
         "set -g history-limit 50000\n"
+        # A fixed, large window: attaching a terminal never resizes an
+        # agent, so its screen (which `auth` and the dialog checks read)
+        # is drawn the same way whoever is looking.
+        "set -g window-size manual\n"
+        f"set -g default-size {COLS}x{ROWS}\n"
         # Each window is named after its agent (sessions stay keyed by
         # session ID), so C-b s / C-b w list agents by name. Nothing the
         # program in the pane does may rename it.
@@ -653,7 +662,7 @@ def start(agent: Agent, cfg: Config) -> None:
     if pane(agent.sid) is not None:
         r = tmux("respawn-pane", "-k", "-t", f"={agent.sid}:", "-c", str(agent.real), *env, *args)
     else:
-        r = tmux("new-session", "-d", "-s", agent.sid, "-n", agent.name, "-x", "220", "-y", "50",
+        r = tmux("new-session", "-d", "-s", agent.sid, "-n", agent.name, "-x", str(COLS), "-y", str(ROWS),
                  "-c", str(agent.real), *env, *args)
     if r.returncode != 0:
         raise RuntimeError(r.stderr.strip() or f"tmux exited {r.returncode}")
@@ -680,16 +689,23 @@ def start(agent: Agent, cfg: Config) -> None:
 _CHOICE = re.compile(r"^\s*(?:[❯>]\s*1\.\s|❯\s*[^\s\d])")
 _CURSOR = re.compile(r"^\s*[❯>]\s*\S")
 _NUMBERED = re.compile(r"^\W*(\d)\.\s")
-_FOOTER = re.compile(r"Esc to cancel|Enter to confirm|Esc to exit")
+# Matched without regard to case: 2.1.34x writes it "enter to confirm · esc
+# to exit". The footer is not required (see dialog_block).
+_FOOTER = re.compile(r"\besc to (?:cancel|exit)\b|\benter to (?:confirm|select)\b",
+                     re.IGNORECASE)
+# Without a footer, the most lines a dialog draws below its cursor's choice.
+MAX_BELOW_CURSOR = 8
 _PROMPT = re.compile(r"^\s*(>|❯)(\s|$)|for shortcuts")
 # Claude Code draws the line above a dialog as ─ or ━, and in 2.1.33x
-# sometimes as ▔ (upper one-eighth block).
-_RULE = re.compile(r"^\s*[─━▔]{10,}")
+# sometimes as ▔ (upper one-eighth block): any run of box-drawing or block
+# characters counts, so the next change of character doesn't break it.
+_RULE = re.compile(r"^\s*[\u2500-\u257f\u2580-\u259f]{10,}")
 
 
 def screen(name: str) -> str | None:
-    """The visible text of the agent's terminal, or None."""
-    r = tmux("capture-pane", "-p", "-t", f"={name}:")
+    """The visible text of the agent's terminal, or None. Wrapped lines are
+    joined, so a long dialog choice is one line whatever the width."""
+    r = tmux("capture-pane", "-p", "-J", "-t", f"={name}:")
     return r.stdout if r.returncode == 0 else None
 
 
@@ -820,20 +836,32 @@ def waiting_prompt(text: str | None) -> str | None:
     return summary[:600] or "a dialog"
 
 
-def dialog_block(text: str | None) -> list[str] | None:
+def dialog_block(text: str | None, need_footer: bool = True) -> list[str] | None:
     """The lines of the dialog at the bottom of the screen (below the last
     horizontal rule, above the footer, choices included, stripped of box
     drawing and blanks), or None if there is no dialog there."""
     if not text:
         return None
     lines = text.rstrip().splitlines()[-40:]
-    # The footer is at the bottom (at most 2 lines below it, none a prompt):
-    # a dialog replaces the prompt, so one quoted in the conversation, with
-    # the prompt below it, isn't one.
+    # A dialog replaces the prompt, so it ends the screen: a footer at most
+    # 2 lines from the bottom, or (unless ``need_footer``: the stuck-agent
+    # alert keeps to dialogs with a footer we know) its cursor's choice at
+    # most MAX_BELOW_CURSOR lines from it (the other choices), with no rule
+    # or prompt below it (the prompt's box has a rule under it). One quoted in the conversation, with the prompt
+    # below it, isn't one.
     footer = next((i for i in range(len(lines) - 1, -1, -1) if _FOOTER.search(lines[i])), None)
-    if footer is None or len(lines) - 1 - footer > 2 or any(
-            _PROMPT.match(line) for line in lines[footer + 1:]):
+    if footer is not None:
+        if len(lines) - 1 - footer > 2 or any(_PROMPT.match(line) for line in lines[footer + 1:]):
+            return None
+    elif need_footer:
         return None
+    else:
+        cur = next((i for i in range(len(lines) - 1, -1, -1) if _CURSOR.match(lines[i])), None)
+        below = [line for line in lines[cur + 1:] if line.strip()] if cur is not None else []
+        if cur is None or len(below) > MAX_BELOW_CURSOR or any(
+                _RULE.match(line) or _PROMPT.match(line) for line in below):
+            return None
+        footer = len(lines)
     if not any(_CHOICE.match(line) for line in lines[:footer]):
         return None
     top = max((i for i in range(footer) if _RULE.match(lines[i])), default=-1) + 1
@@ -962,6 +990,7 @@ class Supervisor:
             log(f"{agent.name}: last ran under {was}, the live account is {now}; "
                 "not started (`claude-agents auth NAME` moves it)")
             if self.cfg.alert_cmd:
+                was, now = account_name(recorded, True), account_name(account, True)
                 send_alert(self.cfg, agent, "account-moved",
                            f"{agent.name} on {self.cfg.host} last ran under {was}, and the "
                            f"live account is {now}; held until `claude-agents auth` moves it")
@@ -1597,10 +1626,13 @@ def live_uuid() -> str | None:
     return uid if isinstance(uid, str) and uid else None
 
 
-def account_name(uid: str | None) -> str:
-    """A saved account's name for an ID, for logs and alerts; never an email."""
+def account_name(uid: str | None, for_alert: bool = False) -> str:
+    """A saved account's name for an ID. On screen and in the supervisor's
+    own log it is the name as saved, a login email included: that is what
+    a person reading them needs. Alerts go over a shared XMPP server, so
+    with ``for_alert`` an email-shaped name is withheld."""
     name = next((n for n, a in saved_accounts().items() if uid and _uuid(a) == uid), None)
-    if name and "@" not in name:
+    if name and not (for_alert and "@" in name):
         return name
     return "a saved account" if name else "an unsaved account"
 
@@ -1662,7 +1694,7 @@ def move_agents(agents: list, new_name: str) -> list[str]:
         old_name, old = by_uid[was]
         approve_move(old, new)
         a.update(account=_uuid(new))
-        log(f"{a.name}: moved from account {account_name(was)} to {account_name(_uuid(new))}")
+        log(f"{a.name}: now on {new_name} (was {old_name})")
     return left
 
 
@@ -1872,15 +1904,23 @@ def account_dialog(text: str | None) -> list[str] | None:
     session belongs to another account": its title, the block's first line
     that isn't a choice. The words alone, anywhere else on screen (in the
     conversation, or in a dialog quoting them), don't count."""
-    block = dialog_block(text)
-    title = next((line for line in block or () if not _CHOICE.match(line)
-                  and not re.match(r"^\d+\.\s", line)), "")
-    return block if title.startswith(ACCOUNT_DIALOG) else None
+    block = dialog_block(text, need_footer=False)
+    if not block:
+        return None
+    # The title is a few lines above the first choice (the dialog's
+    # "Started as" and "Logged in as" lines come between), whatever is
+    # drawn around it; the block from the title on is the dialog.
+    first = next((i for i, line in enumerate(block)
+                  if _CHOICE.match(line) or _CURSOR.match(line) or _NUMBERED.match(line)),
+                 len(block))
+    title = next((i for i in range(first - 1, max(first - 11, -1), -1)
+                  if block[i].lower().startswith(ACCOUNT_DIALOG.lower())), None)
+    return block[title:] if title is not None else None
 
 
 def confirm_dialog(text: str | None) -> list[str] | None:
     """The dialog block when it offers Go Back and Continue."""
-    block = dialog_block(text)
+    block = dialog_block(text, need_footer=False)
     return block if block and _choice(block, CONTINUE) is not None and any(
         GO_BACK.match(line) for line in block) else None
 
@@ -1913,6 +1953,28 @@ def _keys(sid: str, *keys: str, literal: bool = False) -> None:
     tmux("send-keys", "-t", f"={sid}:", *(["-l"] if literal else []), *keys)
 
 
+# What Claude Code shows when the login it was given no longer works (a
+# saved login whose refresh token was used up elsewhere, say).
+LOGIN_EXPIRED = re.compile(r"login expired|please run /login", re.IGNORECASE)
+EXPIRED_SEEN = 10  # looks in a row (about 30 s at settle's poll)
+
+
+def save_screen(a, text: str) -> Path | None:
+    """Keep the screen an agent was left on after a switch, for whoever
+    looks into it: in the state directory, readable only by us (it is the
+    agent's conversation). Returns its path, or None if it couldn't."""
+    d = state_dir() / "screens"
+    path = d / f"{a.sid}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.txt"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+    except OSError:
+        return None
+    return path
+
+
 def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
            clock=time.monotonic, sleep=time.sleep,
            copied: list | None = None) -> tuple[list[str], bool]:
@@ -1937,6 +1999,12 @@ def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
         return (RC_ACTIVE in (history(a.sid) or "")
                 or rc_active_record(a.real, a.sid, since_ms))
 
+    def done(a, v, what: str) -> None:
+        # Each agent's outcome is printed as it happens, so a slow switch
+        # shows where it is rather than looking hung.
+        v["done"] = what
+        log(f"{a.name}: {what}")
+
     while clock() < end and any(v["done"] is None for v in st.values()):
         for i, a in enumerate(agents):
             v = st[a.sid]
@@ -1944,12 +2012,12 @@ def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
             if v["done"] is not None or not p or p.dead:
                 continue  # done, or the supervisor is (re)starting it
             text = screen(a.sid) or ""
-            if v["before"] is not None and dialog_block(text) is None:
+            if v["before"] is not None and dialog_block(text, need_footer=False) is None:
                 if (new := _copied_session(a, v["before"])) is not None:
                     try:
                         b = take_copy(a, new)
                     except (OSError, RuntimeError) as exc:
-                        v["done"] = f"stopped: moving it to its copy {new} failed ({exc})"
+                        done(a, v, f"stopped: moving it to its copy {new} failed ({exc})")
                         continue
                     log(f"{a.name}: carries on as its copy {new} (was {a.sid})")
                     v.update(before=None, copied=a.sid, restarted=True)
@@ -1965,10 +2033,10 @@ def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
                 if want is None or v["moves"] > MOVES:
                     a.update(stopped=True)
                     stop(a.sid)
-                    v["done"] = ("stopped: Claude Code's account dialog offers neither \"don't "
-                                 "ask again\" nor a copy (a person's call)" if want is None else
-                                 "stopped: couldn't move the account dialog's cursor to "
-                                 f"\"{how}\" (a person's call)")
+                    done(a, v, "stopped: Claude Code's account dialog offers neither \"don't "
+                         "ask again\" nor a copy (a person's call)" if want is None else
+                         "stopped: couldn't move the account dialog's cursor to "
+                         f"\"{how}\" (a person's call)")
                 elif v["tries"] < TRIES:
                     if how == "copy and continue" and v["before"] is None:
                         v["before"] = _sessions(a.real)
@@ -1983,10 +2051,10 @@ def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
                 if want is None or v["moves"] > MOVES:
                     a.update(stopped=True)
                     stop(a.sid)
-                    v["done"] = ("stopped: Claude Code's confirmation offers no \"Continue\" "
-                                 "(a person's call)" if want is None else
-                                 "stopped: couldn't move the confirmation's cursor to "
-                                 "\"Continue\" (a person's call)")
+                    done(a, v, "stopped: Claude Code's confirmation offers no \"Continue\" "
+                         "(a person's call)" if want is None else
+                         "stopped: couldn't move the confirmation's cursor to "
+                         "\"Continue\" (a person's call)")
                 elif _select(a.sid, block, want):
                     v["tries"] += 1
                 else:
@@ -2009,8 +2077,18 @@ def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
             if rc_up(a):
                 _keys(a.sid, WAKE, literal=True)
                 _keys(a.sid, "Enter")
-                v["done"] = "back at work, woken"
-                log(f"{a.name}: back at work, woken")
+                done(a, v, "back at work, woken")
+            elif LOGIN_EXPIRED.search("\n".join(text.rstrip().splitlines()[-8:])):
+                # Waiting won't help: the account itself needs a new login.
+                # A resumed conversation repaints old lines, so only one
+                # seen on EXPIRED_SEEN looks in a row counts. Not stopped, so
+                # the next `auth` resumes it.
+                v["expired"] = v.get("expired", 0) + 1
+                if v["expired"] >= EXPIRED_SEEN:
+                    done(a, v, "the login has expired: run `claude-agents auth NAME force` "
+                               "to log in again")
+            else:
+                v["expired"] = 0
         if any(v["done"] is None for v in st.values()):
             sleep(poll)
     lines, ok = [], True
@@ -2018,12 +2096,14 @@ def settle(agents: list, wait: float = SETTLE_S, poll: float = 3.0,
         v, p = st[a.sid], pane(a.sid)
         rc = "yes" if p and not p.dead and rc_up(a) else "no"
         what = v["done"]
-        if what is None or what.startswith("stopped"):
+        if what is None or what.startswith(("stopped", "the login has expired")):
             ok = False
         if what is None:
             text = screen(a.sid) if p and not p.dead else None
             what = ("not running" if text is None else
                     f"stuck at: {waiting_prompt(text) or 'a screen with no remote control'}")
+            if text is not None and (path := save_screen(a, history(a.sid) or text)):
+                what += f" (its screen is saved in {path})"
         if v["copied"]:
             what += (f"; carries on as a copy of {v['copied']}, under a new session ID "
                      "and so a new XMPP address")
