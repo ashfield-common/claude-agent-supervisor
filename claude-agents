@@ -130,6 +130,10 @@ class Config:
     push_url: str = ""
     # AGENTS_USAGE_PUSH_TOKEN_FILE: the push's bearer token (64 hex, mode 600).
     push_token_file: Path = Path("~/.config/claude-agents/usage-push.token")
+    # AGENTS_ROTATE: saved accounts to rotate through at the limit, in order; [] is off.
+    rotate: list[str] = field(default_factory=list)
+    # AGENTS_ROTATE_MIN_MINUTES: the least time on an account before rotating on.
+    rotate_min_s: float = 3600.0
 
     @property
     def plugins(self) -> list[str]:
@@ -147,6 +151,19 @@ def _alert_at(text: str) -> float:
     if got is None or not 0 < got <= 100:
         log(f"AGENTS_USAGE_ALERT_AT={text!r} isn't a percentage; using 98")
         return 98.0
+    return got
+
+
+def _minutes_setting(text: str) -> float:
+    """AGENTS_ROTATE_MIN_MINUTES; a value that isn't a number of minutes is
+    logged and 60 used, so it never stops the supervisor."""
+    try:
+        got = float(text)
+    except ValueError:
+        got = -1.0
+    if not 0 <= got <= 7 * 24 * 60:
+        log(f"AGENTS_ROTATE_MIN_MINUTES={text!r} isn't a number of minutes; using 60")
+        return 60.0
     return got
 
 
@@ -183,6 +200,8 @@ def load_config(path: Path | None = None) -> Config:
         push_url=own.get("AGENTS_USAGE_PUSH_URL", "").strip(),
         push_token_file=Path(own.get("AGENTS_USAGE_PUSH_TOKEN_FILE", "")
                              or _home() / ".config/claude-agents/usage-push.token").expanduser(),
+        rotate=[a.lower() for a in own.get("AGENTS_ROTATE", "").replace(",", " ").split()],
+        rotate_min_s=60 * _minutes_setting(own.get("AGENTS_ROTATE_MIN_MINUTES", "60")),
     )
 
 
@@ -1691,6 +1710,8 @@ def put_live(parts: dict) -> None:
     cred["claudeAiOauth"] = parts["claudeAiOauth"]
     _write_600(cred_p, cred)
     _write_600(conf_p, conf)
+    state_dir().mkdir(parents=True, exist_ok=True)
+    (state_dir() / SWITCHED_FILE).touch()  # when, for rotation's least time
 
 
 def clear_live() -> None:
@@ -1752,6 +1773,11 @@ def _auth(cfg: Config, args) -> list | None:
     action = getattr(args, "action", None)
     if action == "delete":
         return _auth_delete(cfg, name)
+    if (name not in saved_accounts() or action == "force") and not sys.stdin.isatty():
+        # Rotation's `auth` (stdin from /dev/null) only ever swaps in a saved
+        # login: no login prompt or URL from a process nobody sees, and no
+        # agent stopped for it.
+        sys.exit(f"claude-agents: logging in as {name} needs a terminal; nothing changed")
     agents = [a for a in list_agents(cfg.root) if not a.meta.get("stopped")]
     agents_ok, cleared, prev = True, False, None
     mark_switching(True)
@@ -2137,6 +2163,15 @@ def _auth_delete(cfg: Config, name: str) -> None:
 # 2 at 100%, 3 unknown (the read failed). No account name and no other key.
 # The bearer token is read from AGENTS_USAGE_PUSH_TOKEN_FILE at each push and
 # goes in the header only; a failed push is logged by its type only.
+#
+# With AGENTS_ROTATE, a read at state 2 (a window at 100%) starts
+# `claude-agents auth NEXT` as a process of its own (the path a person takes:
+# stop, save the live login back, swap, restart, settle), NEXT being the first
+# account after the live one in that list, round the end, that is saved and not
+# marked used up (see `used_up`). Not within AGENTS_ROTATE_MIN_MINUTES of the
+# last switch; never a login; and after a switch that fails (`auth` exits
+# non-zero), no more until a person switches by hand. Names are logged on the
+# host only; the alert names none.
 
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 USAGE_BETA = "oauth-2025-04-20"
@@ -2146,6 +2181,12 @@ UNKNOWN_ALERT_S = 3600.0
 # How long an account counts as used up when the read gave no reset time.
 NO_RESET_S = 3600.0
 ACCOUNTS_FILE = "accounts.json"
+# Touched by each switch of the live account (put_live).
+SWITCHED_FILE = "switched"
+# Where rotation's own `auth` writes its output.
+ROTATE_LOG = "rotate.log"
+# Touched when rotation's switch fails: no more until a later switch.
+ROTATE_FAILED = "rotate-failed"
 PUSH_TIMEOUT_S = 10.0
 PUSH_MIN_GAP_S = 60.0
 PUSH_TOKEN_RE = re.compile(r"[0-9a-f]{64}")
@@ -2235,6 +2276,11 @@ class UsageWatch:
             log(f"AGENTS_ACCOUNTS: {bad} name(s) look like a login email or aren't "
                 "account names; usage alerts are off (save them under plain names with `auth`)")
             cfg.accounts = []
+        if cfg.rotate and (bad := bad_account_names(cfg.rotate)):
+            log(f"AGENTS_ROTATE: {bad} name(s) look like a login email or aren't "
+                "account names; rotation is off (save them under plain names with `auth`)")
+            cfg.rotate = []
+        self.switch = None  # rotation's running `auth`
 
     def _once(self, event: str, key: str, text: str) -> None:
         if key not in self.said and send_alert(self.cfg, None, event, text):
@@ -2292,16 +2338,105 @@ class UsageWatch:
         except Exception as exc:  # noqa: BLE001 - its type only, never its text
             log(f"usage push: failed ({type(exc).__name__})")
 
-    def check(self, agents: list[Agent]) -> None:
-        if not self.cfg.accounts and not self.cfg.push_url:
+    # The switch files' times are the wall clock's (file mtimes), so they are
+    # compared with time.time(); used-up marks are the usage read's, by clock.
+    @staticmethod
+    def _mtime(name: str) -> float | None:
+        try:
+            return (state_dir() / name).stat().st_mtime
+        except OSError:
+            return None
+
+    def _switched_at(self) -> float | None:
+        return self._mtime(SWITCHED_FILE)
+
+    def _watch_switch(self) -> None:
+        """Note how rotation's last `auth` ended, once it has."""
+        if self.switch is None or (code := self.switch.poll()) is None:
             return
+        self.switch = None
+        if code:
+            state_dir().mkdir(parents=True, exist_ok=True)
+            (state_dir() / ROTATE_FAILED).touch()  # kept across restarts
+            log(f"rotation: the switch failed (auth exited {code}; see {ROTATE_LOG}); "
+                "no more rotation until a person switches with `auth`")
+            send_alert(self.cfg, None, "rotate-failed",
+                       f"{self.cfg.host}: rotating to the next saved Claude account failed; "
+                       "agents may be waiting. Rotation is off until a person runs "
+                       "`claude-agents auth NAME`.")
+
+    def rotate(self, windows, now: float) -> None:
+        """At state 2, start a switch to the next eligible account."""
+        if usage_state(windows, self.cfg.alert_at) != 2 or self.switch is not None:
+            return
+        if switching_since() is not None:
+            return
+        switched = self._switched_at()
+        failed = self._mtime(ROTATE_FAILED)
+        if failed is not None:
+            if switched is None or switched <= failed:
+                return
+            (state_dir() / ROTATE_FAILED).unlink(missing_ok=True)  # a person switched since
+        if switched is not None and time.time() - switched < self.cfg.rotate_min_s:
+            self._log_once("rotate-soon", "rotation: at the limit, but the last switch was "
+                           "under AGENTS_ROTATE_MIN_MINUTES ago; waiting")
+            return
+        self.logged.discard("rotate-soon")
+        try:
+            live = live_account()
+        except SystemExit:
+            log("rotation: the live account files are a mixed pair; not rotating")
+            return
+        saved = saved_accounts()
+        current = next((n for n, a in saved.items() if live and _uuid(a) == _uuid(live)), None)
+        used = {n for n, t in self._used_up().items() if t > now}
+        order = self.cfg.rotate
+        start = order.index(current) + 1 if current in order else 0
+        nxt = next((n for n in order[start:] + order[:start]
+                    if n != current and n in saved and n not in used), None)
+        if nxt is None:
+            self._log_once("rotate-none", "rotation: at the limit, and no account in "
+                           "AGENTS_ROTATE is saved and free; not rotating")
+            return
+        self.logged.discard("rotate-none")
+        log(f"rotation: {current or 'the account in use'} is at the limit; switching to {nxt}")
+        self.switch = start_switch(nxt)
+        send_alert(self.cfg, None, "rotate",
+                   f"{self.cfg.host}: the Claude account in use reached its usage limit; "
+                   "switching every agent to the next saved account")
+
+    def _mark_used(self, windows, now: float) -> tuple[str | None, dict[str, float]]:
+        """Mark the live account used up while a window is at the alert mark;
+        returns (the live account's saved name, the marks still running)."""
+        used = {n: t for n, t in self._used_up().items() if t > now}
+        try:
+            live = live_account()
+        except SystemExit:
+            return None, used
+        current = next((n for n, a in saved_accounts().items()
+                        if live and _uuid(a) == _uuid(live)), None)
+        resets = [r for u, r in windows if u >= self.cfg.alert_at and r]
+        if current and max(u for u, _ in windows) >= self.cfg.alert_at:
+            used[current] = max(resets, default=now + NO_RESET_S)
+            self._save_used_up(used)
+        return current, used
+
+    def check(self, agents: list[Agent]) -> None:
+        if not self.cfg.accounts and not self.cfg.push_url and not self.cfg.rotate:
+            return
+        self._watch_switch()
         now = self.clock()
         if now < self.next_read:
             return
         self.next_read = now + USAGE_EVERY_S
         windows = self.read()
         self.push(usage_state(windows, self.cfg.alert_at), now)
-        if not self.cfg.accounts:
+        if self.cfg.rotate and windows is not None and not self.cfg.accounts:
+            self._mark_used(windows, now)
+        if self.cfg.rotate and windows is not None:
+            self.rotate(windows, now)
+        # A switch rotation has under way makes "switch by hand" wrong.
+        if not self.cfg.accounts or self.switch is not None:
             return
         if windows is None:
             self.unknown_since = self.unknown_since or now
@@ -2348,6 +2483,16 @@ class UsageWatch:
                    + (f" (it resets {_clock_text(max(resets))})" if resets else "")
                    + ". Saved accounts: " + ", ".join(listed) + ". To move every agent: "
                    "`claude-agents auth NAME`.")
+
+
+def start_switch(name: str):
+    """Run `claude-agents auth NAME` as a process of its own, its output to
+    the state directory's rotate.log; the supervisor goes on meanwhile."""
+    state_dir().mkdir(parents=True, exist_ok=True)
+    with open(state_dir() / ROTATE_LOG, "ab") as out:
+        return subprocess.Popen([sys.executable, os.path.abspath(__file__), "auth", name],
+                                stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                start_new_session=True)
 
 
 def main(argv: list[str] | None = None) -> None:
